@@ -172,6 +172,9 @@ class IspDnsApi(FakeApi):
             if method == 'PUT':
                 self.rows[endpoint].update(payload)
                 return self.rows[endpoint], None
+            if method == 'DELETE':
+                del self.rows[endpoint]
+                return {}, None
             IspDnsApi.next_id += 1
             row = dict(payload, id=IspDnsApi.next_id, sys_groupid=3)
             self.rows['%s/%d' % (endpoint, row['id'])] = row
@@ -180,8 +183,8 @@ class IspDnsApi(FakeApi):
 
 
 def check_zones(config):
-    """--zone and --zones on the old ISPConfig: a domain without a website gets its zone; the WHMCS module's starting zone
-    (only the name servers' records) of another one is filled; addresses stay as they are."""
+    """--zone and --zones on the old ISPConfig: a domain without a website gets its zone; the zone the WHMCS module created
+    for another one (its name servers and a template record) gets the copy instead; addresses stay as they are."""
     sql("""INSERT INTO dbispconfig.dns_soa VALUES (12,'alone.test.','ns0.old.test.','hostmaster.alone.test.',1,7200,540,604800,3600,3600,'Y','N'),
             (13,'filled.test.','ns0.old.test.','hostmaster.filled.test.',1,7200,540,604800,3600,3600,'Y','N');
         INSERT INTO dbispconfig.dns_rr VALUES (20,1,12,'alone.test.','NS','ns0.old.test.',0,3600,'Y'), (21,1,12,'alone.test.','A','192.0.2.20',0,3600,'Y'),
@@ -189,7 +192,10 @@ def check_zones(config):
             (24,1,13,'filled.test.','MX','mail.old.test.',10,3600,'Y');""")
     FakeApi.rows.update({'/dns/soa/700': {'id': 700, 'origin': 'filled.test.', 'active': True, 'sys_groupid': 3},
                          '/dns/records/701': {'id': 701, 'zone': 700, 'name': 'filled.test.', 'type': 'NS', 'data': 'ns1.target.test.'},
-                         '/dns/records/702': {'id': 702, 'zone': 700, 'name': 'filled.test.', 'type': 'NS', 'data': 'ns2.target.test.'}})
+                         '/dns/records/702': {'id': 702, 'zone': 700, 'name': 'filled.test.', 'type': 'NS', 'data': 'ns2.target.test.'},
+                         # from the module's zone template: replaced by the copy
+                         '/dns/records/703': {'id': 703, 'zone': 700, 'name': 'filled.test.', 'type': 'MX', 'hostname': 'mail.target.test.',
+                                              'priority': 10}})
     public = FakeDns({name: [('NS', 'ns0.old.test')] for name in ('alone.test', 'filled.test', 'example.test')})
     try:
         report = m.zone_inventory(config, resolvers=[public.address])

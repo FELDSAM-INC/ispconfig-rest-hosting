@@ -1559,8 +1559,11 @@ class Migration:
             return sum('rr:%s:%d' % (zone['origin'], index) not in objects and index not in zone.get('rejected', [])
                        for index in range(len(zone['records'])))
 
+        # Records of the client's zone that the copy replaces make room (deleted first)
+        deleted = set(self.state.get('deleted_records', []))
+        freed = sum(1 for zone in plan['zones'] for old in zone.get('replace', []) if old['id'] not in deleted)
         return {'dns_zones': sum('zone:' + zone['origin'] not in objects and not zone.get('fill') for zone in plan['zones']),
-                'dns_records': sum(records(zone) for zone in plan['zones'])}
+                'dns_records': max(0, sum(records(zone) for zone in plan['zones']) - freed)}
 
     def allocation(self, summary):
         """Quotas of the migrated objects, checked against the measured source sizes.
@@ -1971,10 +1974,15 @@ class Migration:
             changes = sorted({'%s -> %s' % (item['old'], item['new']) for item in zone['remapped']})
             names = sorted({item['name'] for item in zone['remapped']})
             print('  %s: %d records%s%s' % (zone['origin'], len(zone['records']),
-                                            ' added to its zone ID %d, which has only the name servers\' records' % zone['fill']
+                                            ' added to its zone ID %d in the new ISPConfig, next to the name servers\' records' % zone['fill']
                                             if zone.get('fill') else '',
                                             '; A/AAAA of %s (%s) become the new web server\'s for: %s' % (
                                                 SOURCE_LABELS[self.kind]['server'], ', '.join(changes), ', '.join(names)) if names else ''))
+            if zone.get('replace'):
+                print('  %s: these %d records of zone ID %d (from its zone template, or added since) are deleted first; public '
+                      'DNS still uses the old name servers, so nobody sees the zone yet:' % (zone['origin'], len(zone['replace']), zone['fill']))
+                for old in zone['replace']:
+                    print('    %s %s %s' % (old['name'], old['type'], old['value'] if len(old['value']) <= 60 else old['value'][:57] + '...'))
             kept = sorted({item['name'] for item in zone.get('kept', [])})
             if kept and zone.get('alone'):
                 print('  %s: A/AAAA pointing to %s stay as they are: %s' % (zone['origin'], SOURCE_LABELS[self.kind]['servers_web'],
@@ -2011,13 +2019,25 @@ class Migration:
                 continue
             name = 'zone:' + zone['origin']
             if zone.get('fill') and name not in self.state['objects']:
-                # The client's zone with only the new name servers' records (the WHMCS module's starting zone): the
-                # records are added to it, as it is (switched on, or off by the module)
+                # The client's zone the WHMCS module created (its name servers, maybe a zone template): the copy goes
+                # into it, as it is (switched on, or off by the module)
                 self.state['objects'][name] = {'endpoint': '/dns/soa', 'record': {'id': zone['fill'], 'origin': zone['soa']['origin']},
                                                'change': None, 'activated': None, 'filled': True}
                 self.save()
             record = self.create(name, '/dns/soa', zone['soa'], wait=False)
             require(str(record['origin']).lower() == zone['soa']['origin'], 'DNS zone identity changed')
+            deleted = self.state.setdefault('deleted_records', [])
+            # Its other records are replaced by the copy; DMARC first, as ISPConfig ties it to the SPF and DKIM records
+            for old in sorted(zone.get('replace', []), key=lambda row: row['type'] != 'DMARC' and not row['value'].startswith('v=DMARC1')):
+                if old['id'] in deleted:
+                    continue
+                try:
+                    self.api.request('DELETE', '/dns/records/%d' % old['id'], None)
+                except ApiError as exc:
+                    if exc.status != 404:  # deleted already
+                        raise
+                deleted.append(old['id'])
+                self.save()
             rejected = zone.setdefault('rejected', [])
             for index, rr in enumerate(zone['records']):
                 if index in rejected:
@@ -2113,7 +2133,8 @@ class Migration:
                 return
             check_counts(self.usage_summary(), self.dns_counts())
             if interactive:
-                confirm('Create these DNS zones in the new ISPConfig? Public DNS keeps using the old name servers until the switch.')
+                confirm(('Copy into the new ISPConfig and delete the records listed above?' if any(zone.get('replace') for zone in plan['zones'])
+                         else 'Create these DNS zones in the new ISPConfig?') + ' Public DNS keeps using the old name servers until the switch.')
             self.create_dns(plan)
         finally:
             self.release_client_key()
@@ -2546,8 +2567,12 @@ class ZoneMigration(Migration):
         return ispconfig_dns_rows(result)
 
     def existing_zone(self, hosting):
-        """The domain's zone of this client in the new ISPConfig when it holds only the new name servers' records (the
-        WHMCS module's starting zone), to be filled; None when there is none. Any other zone stops."""
+        """The domain's zone of this client in the new ISPConfig (the one the WHMCS module creates with DNS management:
+        the new name servers' records, maybe those of a zone template), to be filled: its ID and the records besides the
+        name servers', which the copy replaces. None when there is none; the zone of another client stops.
+
+        Replacing is safe because the zone is copied only while public DNS uses the old name servers: nobody sees the
+        new zone yet. The plan lists those records and the run asks before deleting them."""
         origin = self.domain + '.'
         found = [row for row in self.admin.all('/dns/soa', origin=origin) if str(row.get('origin', '')).lower() == origin]
         if not found:
@@ -2559,10 +2584,8 @@ class ZoneMigration(Migration):
         other = [row for row in self.admin.all('/dns/records', zone=zone_id)
                  if not (str(row.get('type')).upper() == 'NS' and str(row.get('name', '')).lower().rstrip('.') in (self.domain, '', '@')
                          and str(row.get('data', '')).lower().rstrip('.') in servers)]
-        require(not other, 'The zone %s (zone ID %d) of client %d already has records besides the name servers\' (%d, e.g. %s %s); '
-                'delete them or the zone in the panel, then repeat' % (self.domain, zone_id, self.client_id, len(other),
-                                                                         other[0].get('name'), other[0].get('type')) if other else '')
-        return zone_id
+        return {'id': zone_id, 'replace': [{'id': int(row['id']), 'name': str(row.get('name', '')), 'type': str(row.get('type', '')).upper(),
+                                            'value': str(row.get('data') or row.get('hostname') or '')} for row in other]}
 
     def dns_plan(self, rows=None, lookup=None):
         label = SOURCE_LABELS[self.kind]
@@ -2586,15 +2609,15 @@ class ZoneMigration(Migration):
             plan['skipped'].append('%s: public DNS does not use %s (%s)' % (self.domain, label['servers'], ', '.join(public) or error))
             return plan
         hosting = self.hosting_addresses(web=False)
-        fill = self.existing_zone(hosting)
+        existing = self.existing_zone(hosting)
         names = [server['name'] for server in hosting['nameservers']]
         addresses = {ip_text(row['address']) for row in grouped.get('ip', [])} - {None}
         copy = nova_zone(zone, records, source_addresses=addresses, ipv4=None, ipv6=None, nameservers=names, remap=False)
         copy.update(alone=True, notes=[dnssec_note(label)] if zone.get('dnssec') else [])
         copy['soa']['server_id'] = hosting['server_id']
-        if fill is not None:
-            # The zone has the new name servers' records already
-            copy['fill'] = fill
+        if existing is not None:
+            # The zone has the new name servers' records already; its other records are replaced
+            copy.update(fill=existing['id'], replace=existing['replace'])
             copy['records'] = [record for record in copy['records'] if not (record['type'] == 'NS' and record['name'] == self.domain + '.'
                                                                             and record['data'].rstrip('.') in names)]
         if self.domain in {row['name'] for row in grouped.get('website', [])}:
@@ -3286,8 +3309,8 @@ def parse_args(argv=None):
         parser.add_argument('--no-dns', action='store_true', help='Do not create the DNS zones of the website')
         parser.add_argument('--zone', action='store_true',
                             help='Only the DNS zone of a domain without a website, into this client (e.g. the domain services '
-                                 'account on the WHMCS domain page; its zone with only the name servers is filled); with --plan: '
-                                 'show it')
+                                 'account on the WHMCS domain page; the zone the WHMCS module created gets the copy instead of '
+                                 'its template records); with --plan: show it')
         parser.set_defaults(command='interactive', source_quiesced=False, target_quiesced=False, config_reviewed=False)
         args = parser.parse_args(argv[1:])
         try:

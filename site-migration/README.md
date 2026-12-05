@@ -472,10 +472,13 @@ ispcp-migrate --zone example.com 123           # create it (asks first)
 ```
 
 `123` is the client in the new ISPConfig. With the WHMCS module's DNS management that is the customer's domain
-services account: saving the domain in WHMCS with the DNS management addon creates it with a zone that holds only the
-name servers' records, and the domain's admin page shows its client ID ("Domain DNS"). `--zone` adds the copied records
-to that zone; another zone of the domain, or the zone of another client, stops before any write. Without a zone it
-creates one like a website's zone (inactive, its records, switched on), with the client's limits checked.
+services account: saving the domain in WHMCS with the DNS management addon creates it with a zone (the name servers'
+records, and those of the zone template chosen in the module), and the domain's admin page shows its client ID ("Domain
+DNS"). `--zone` copies into that zone: its records other than the name servers' (the template's mail records, for
+example) are deleted first, listed in the plan and only after the confirmation. That is safe because the zone is copied
+only while public DNS uses the old server's name servers, so nobody sees the new zone yet. The zone of another client
+stops before any write. Without a zone it creates one like a website's zone (inactive, its records, switched on), with
+the client's limits checked.
 
 The copy follows the rules of a website's zones above (name servers, SPF/DMARC/DKIM, CAA, records switched off, DNSSEC),
 except that **addresses stay as they are**: there is no website to move, and the plan lists the names that point to the

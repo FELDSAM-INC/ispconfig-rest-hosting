@@ -128,7 +128,8 @@ PY;
             $headers = $message['key'] === null ? $this->tenantHeaders('admin') : ['X-API-Key' => $message['key']];
             $response = $this->json($message['method'], '/api/v1'.$message['path'], $message['payload'] ?? [], $headers);
             $calls[] = $message + ['status' => $response->status()];
-            fwrite($pipes[0], json_encode(['status' => $response->status(), 'body' => $response->json()], JSON_THROW_ON_ERROR)."\n");
+            // 204 (a DELETE) has no body
+            fwrite($pipes[0], json_encode(['status' => $response->status(), 'body' => $response->status() === 204 ? [] : $response->json()], JSON_THROW_ON_ERROR)."\n");
             fflush($pipes[0]);
         }
         fclose($pipes[0]);
@@ -624,7 +625,7 @@ PY;
         $this->assertSame(['POST /dns/records 201' => 4], array_count_values(array_filter($writes, fn ($write) => str_contains($write, '/dns/'))));
     }
 
-    public function test_a_zone_of_another_client_or_with_records_stops_before_any_write(): void
+    public function test_a_zone_of_another_client_stops_before_any_write(): void
     {
         $this->dnsServer();
         $this->assignServers('clientA', ['web' => [1], 'db' => [1], 'dns' => [3]]);
@@ -633,17 +634,38 @@ PY;
         $this->assertFalse($refused['ok']);
         $this->assertStringContainsString('exists in the new ISPConfig (zone ID '.$zone.'), but not for client', $refused['error']);
         $this->assertSame([], $this->writes($calls));
+    }
 
-        DB::table('dns_rr')->delete();
-        DB::table('dns_soa')->delete();
+    public function test_the_records_of_the_zone_template_are_replaced_by_the_copy(): void
+    {
+        // Production 2026-12-05: the WHMCS module created the zone from a zone template, with mail records of the new servers
+        $this->dnsServer();
+        $this->setClientLimit('clientB', 'limit_dns_zone', 1);
+        $this->setClientLimit('clientB', 'limit_dns_record', 7);
         $zone = $this->startingZone('clientB');
-        $key = $this->postJson('/api/v1/system/api-keys', ['name' => 'customer', 'client_id' => $this->tenant('clientB')['client_id']],
+        $key = $this->postJson('/api/v1/system/api-keys', ['name' => 'template', 'client_id' => $this->tenant('clientB')['client_id']],
             $this->tenantHeaders('admin'))->json('key');
-        $this->postJson('/api/v1/dns/records', ['zone' => $zone, 'name' => 'www', 'type' => 'A', 'data' => '198.51.100.9'], ['X-API-Key' => $key])->assertCreated();
-        [$refused, $calls] = $this->runMigration($this->zoneMigration());
-        $this->assertFalse($refused['ok']);
-        $this->assertStringContainsString('already has records besides the name servers', $refused['error']);
-        $this->assertSame([], $this->writes($calls));
+        foreach ([['name' => 'alone.test.', 'type' => 'MX', 'hostname' => 'mail.target.test.', 'priority' => 10],
+            ['name' => '_autodiscover._tcp.alone.test.', 'type' => 'SRV', 'hostname' => 'mail.target.test.', 'priority' => 0, 'weight' => 0, 'port' => 443],
+            ['name' => 'alone.test.', 'type' => 'SPF', 'allow_mx' => true, 'policy' => 'softfail']] as $record) {
+            $this->postJson('/api/v1/dns/records', ['zone' => $zone] + $record, ['X-API-Key' => $key])->assertCreated();
+        }
+
+        [$result, $calls] = $this->runMigration($this->zoneMigration());
+
+        $this->assertTrue($result['ok'], $result['error'] ?? '');
+        // The API lists SPF as the TXT row it is
+        $this->assertEqualsCanonicalizing(['MX', 'SRV', 'TXT'], array_column($result['state']['dns']['zones'][0]['replace'], 'type'));
+        $records = DB::table('dns_rr')->where('zone', $zone)->get()->map(fn ($rr) => [$rr->name, $rr->type, $rr->data, (int) $rr->aux])->all();
+        $this->assertEqualsCanonicalizing([
+            ['alone.test.', 'NS', 'ns1.target.test.', 0], ['alone.test.', 'NS', 'ns2.target.test.', 0],
+            ['alone.test.', 'A', '203.0.113.20', 0], ['vps.alone.test.', 'A', '198.51.100.70', 0],
+            ['alone.test.', 'MX', 'mail.old.test.', 10], ['alone.test.', 'TXT', 'v=spf1 mx a ~all', 0],
+        ], $records, 'the template records are gone, the old zone is there');
+        $writes = array_values(array_filter($this->writes($calls), fn ($write) => str_contains($write, '/dns/')));
+        $this->assertSame(3, count(array_filter($writes, fn ($write) => str_starts_with($write, 'DELETE /dns/records/'))));
+        $this->assertSame(['POST /dns/records 201'], array_values(array_unique(array_slice($writes, 3))), 'deleted first, then the copy');
+        $this->assertSame([], $this->rejectedZoneWrites('alone.test.'));
     }
 
     public function test_a_plesk_alias_zone_kept_in_step_with_the_domain_follows_its_zone(): void

@@ -1563,12 +1563,39 @@ class ZoneMigrationTests(unittest.TestCase):
         self.assertEqual({90}, {call.args[2]['zone'] for call in calls})
         self.assertIn('DNS zone alone.test: 4 records added (zone ID 90)', output.getvalue())
         self.assertTrue(migration.state['objects']['zone:alone.test']['filled'])
-        # Other records, or another client's zone: stop before any write
-        for api, message in ((ZoneApi([{'id': 90, 'origin': 'alone.test.'}], starting + [{'id': 3, 'zone': 90, 'name': 'www', 'type': 'A', 'data': ISP_WEB}]),
-                              'already has records besides the name servers.* \\(1, e.g. www A\\)'),
-                             (ZoneApi([{'id': 90, 'origin': 'alone.test.'}], starting, owner=9), 'exists in the new ISPConfig \\(zone ID 90\\), but not for client 6')):
-            with self.subTest(message=message), self.assertRaisesRegex(m.MigrationError, message):
-                self.migration(api).dns_plan(rows=m.ispconfig_dns_rows(ALONE_DNS), lookup=self.public('ns0.provider.test'))
+        # Another client's zone: stop before any write
+        api = ZoneApi([{'id': 90, 'origin': 'alone.test.'}], starting, owner=9)
+        with self.assertRaisesRegex(m.MigrationError, 'exists in the new ISPConfig \\(zone ID 90\\), but not for client 6'):
+            self.migration(api).dns_plan(rows=m.ispconfig_dns_rows(ALONE_DNS), lookup=self.public('ns0.provider.test'))
+
+    def test_the_records_of_the_zone_template_are_replaced_by_the_copy(self):
+        # Production 2026-12-05: the WHMCS module created the zone from a zone template (9 records besides the NS)
+        template = [{'id': 1, 'zone': 90, 'name': 'alone.test.', 'type': 'NS', 'data': 'ns1.target.test.'},
+                    {'id': 2, 'zone': 90, 'name': 'alone.test.', 'type': 'NS', 'data': 'ns2.target.test.'},
+                    {'id': 3, 'zone': 90, 'name': '_autodiscover._tcp.alone.test.', 'type': 'SRV', 'data': '0 443 mail.target.test.'},
+                    {'id': 4, 'zone': 90, 'name': 'alone.test.', 'type': 'SPF', 'data': 'v=spf1 mx a ~all'},
+                    {'id': 5, 'zone': 90, 'name': '_dmarc.alone.test.', 'type': 'DMARC', 'data': 'v=DMARC1; p=none'}]
+        api = ZoneApi([{'id': 90, 'origin': 'alone.test.'}], template)
+        plan = self.migration(api).dns_plan(rows=m.ispconfig_dns_rows(ALONE_DNS), lookup=self.public('ns0.provider.test'))
+        zone, = plan['zones']
+        self.assertEqual((90, [3, 4, 5]), (zone['fill'], [old['id'] for old in zone['replace']]))
+        counted = self.migration(api)
+        counted.state['dns'] = plan
+        self.assertEqual({'dns_zones': 0, 'dns_records': 1}, counted.dns_counts(), 'the deleted records make room')
+        with patch('sys.stdout', io.StringIO()) as output:
+            self.migration(api).print_dns_plan(plan, when='now')
+        self.assertIn('  alone.test: these 3 records of zone ID 90 (from its zone template, or added since) are deleted first', output.getvalue())
+        self.assertIn('    _autodiscover._tcp.alone.test. SRV 0 443 mail.target.test.\n', output.getvalue())
+        migration = self.migration(api)
+        migration.use_client_key, migration.verify_dns, migration.api = MagicMock(), MagicMock(), MagicMock()
+        migration.api.get.return_value = {'id': 90, 'origin': 'alone.test.'}
+        migration.api.request.side_effect = [({}, None)] * 2 + [m.ApiError('gone', 404)] + [({'id': 100 + i, 'zone': 90}, None) for i in range(4)]
+        with patch('sys.stdout', io.StringIO()):
+            migration.create_dns(plan)
+        calls = [call.args[:2] for call in migration.api.request.call_args_list]
+        # DMARC first; a record deleted meanwhile is fine; then the copy
+        self.assertEqual([('DELETE', '/dns/records/5'), ('DELETE', '/dns/records/3'), ('DELETE', '/dns/records/4')] + [('POST', '/dns/records')] * 4, calls)
+        self.assertEqual([5, 3, 4], migration.state['deleted_records'])
 
     def test_a_website_on_the_old_server_is_pointed_to_its_migration(self):
         rows = m.ispconfig_dns_rows(dict(ALONE_DNS, websites=['alone.test']))
