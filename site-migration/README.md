@@ -459,6 +459,36 @@ the plan prints. `--no-dns` migrates without the zones. For a website copied by 
 `ispcp-migrate example.com 123 --plan --dns` to see its zones and `ispcp-migrate example.com 123 --dns` to create
 them; the migration's state directory is reused.
 
+## Zones of domains without a website
+
+A domain without a website on the old server (the customer has only the domain, a VPS, or mail elsewhere) moves its
+zone alone, from the old ISPConfig or from Plesk (`--from plesk`):
+
+```bash
+ispcp-migrate --zones                          # zones of the old server without a website, and where public DNS delegates them
+ispcp-migrate --zones --from plesk --all       # every zone of Plesk
+ispcp-migrate --zone example.com 123 --plan    # the copy, read-only
+ispcp-migrate --zone example.com 123           # create it (asks first)
+```
+
+`123` is the client in the new ISPConfig. With the WHMCS module's DNS management that is the customer's domain
+services account: saving the domain in WHMCS with the DNS management addon creates it with a zone that holds only the
+name servers' records, and the domain's admin page shows its client ID ("Domain DNS"). `--zone` adds the copied records
+to that zone; another zone of the domain, or the zone of another client, stops before any write. Without a zone it
+creates one like a website's zone (inactive, its records, switched on), with the client's limits checked.
+
+The copy follows the rules of a website's zones above (name servers, SPF/DMARC/DKIM, CAA, records switched off, DNSSEC),
+except that **addresses stay as they are**: there is no website to move, and the plan lists the names that point to the
+old servers. The zone is copied only while public DNS uses the old server's name servers. A website's zone moves with
+the website (`ispcp-migrate example.com 123`); `--zone` on a website's domain says so. The state is kept in
+`state_dir/zones/DOMAIN`, apart from a website migration of the same domain. Then change the name servers, e.g. with
+*Point the domain to us* on the domain's DNS page in WHMCS.
+
+`--zones` reads the zones on the old panel (`source-dns.php`) or with `plesk db` (read-only), asks the public resolvers
+(`--resolver IP`) for each zone's name servers and the new ISPConfig for its zones. `DNS old`: public DNS uses the old
+server's name servers, so the zone is live there; `other`: other name servers; `none`: none (unregistered, or the
+resolver failed). `NEW ZONE` is the zone ID in the new ISPConfig. `--json` prints everything.
+
 ### Batch and existing manual migrations
 
 The original explicit interface remains available for automation or an existing custom state path:

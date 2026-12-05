@@ -43,7 +43,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix='migration-bridge-') as state:
         if request.get('state'):
             m.atomic_json(Path(state) / 'state.json', request['state'])
-        migration = m.Migration(request['config'], state, request['domain'], request['client_id'])
+        # zone: --zone, the zone of a domain without a website
+        migration = (m.ZoneMigration if request.get('zone') else m.Migration)(request['config'], state, request['domain'], request['client_id'])
         migration.state['inventory'] = request['inventory']
         migration.state['source_size'] = request['source_size']
         migration.state['cron_jobs'] = request.get('cron_jobs', [])

@@ -567,6 +567,85 @@ PY;
         $this->assertNotContains('POST /dns/records 422', $this->writes($calls));
     }
 
+    /** --zone of alone.test from the old ISPConfig (source-dns.php's output without a website) into clientB. */
+    private function zoneMigration(): array
+    {
+        $request = $this->migration([], ['domain' => 'alone.test', 'zone' => true, 'dns_only' => true]);
+        $record = fn (int $id, string $type, string $name, string $data, int $aux = 0): array => ['id' => (string) $id, 'zone' => '12',
+            'name' => $name, 'type' => $type, 'data' => $data, 'aux' => (string) $aux, 'ttl' => '3600', 'active' => 'Y'];
+        $request['dns'] = ['source_dns' => [
+            'zones' => [['id' => '12', 'origin' => 'alone.test.', 'ns' => 'ns0.old.test.', 'mbox' => 'hostmaster.alone.test.', 'refresh' => '7200',
+                'retry' => '540', 'expire' => '604800', 'minimum' => '3600', 'ttl' => '3600', 'active' => 'Y', 'dnssec_wanted' => 'N']],
+            'records' => [$record(1, 'NS', 'alone.test.', 'ns0.old.test.'), $record(2, 'A', 'alone.test.', '203.0.113.20'),
+                $record(3, 'A', 'vps', '198.51.100.70'), $record(4, 'MX', 'alone.test.', 'mail.old.test.', 10),
+                $record(5, 'TXT', 'alone.test.', 'v=spf1 a mx ~all')],
+            'ips' => ['203.0.113.20'], 'server' => null, 'websites' => ['migrated-shop.test'],
+        ], 'public' => ['alone.test' => ['ns0.old.test']]];
+
+        return $request;
+    }
+
+    /** The WHMCS module's starting zone of alone.test: only the name servers' records, written with the client's key. */
+    private function startingZone(string $tenant): int
+    {
+        $key = $this->postJson('/api/v1/system/api-keys', ['name' => 'whmcs', 'client_id' => $this->tenant($tenant)['client_id']],
+            $this->tenantHeaders('admin'))->assertCreated()->json('key');
+        $headers = ['X-API-Key' => $key];
+        $zone = $this->postJson('/api/v1/dns/soa', ['origin' => 'alone.test.', 'ns' => 'ns1.target.test.', 'mbox' => 'hostmaster.alone.test.',
+            'server_id' => 3, 'active' => true], $headers)->assertCreated()->json('id');
+        foreach (['ns1.target.test.', 'ns2.target.test.'] as $server) {
+            $this->postJson('/api/v1/dns/records', ['zone' => $zone, 'name' => 'alone.test.', 'type' => 'NS', 'data' => $server], $headers)->assertCreated();
+        }
+
+        return (int) $zone;
+    }
+
+    public function test_a_zone_without_a_website_fills_the_starting_zone_of_the_client(): void
+    {
+        $this->dnsServer();
+        $this->setClientLimit('clientB', 'limit_dns_zone', 1);
+        $this->setClientLimit('clientB', 'limit_dns_record', 10);
+        $zone = $this->startingZone('clientB');
+
+        [$result, $calls] = $this->runMigration($this->zoneMigration());
+
+        $this->assertTrue($result['ok'], $result['error'] ?? '');
+        $this->assertSame($zone, $result['state']['dns']['zones'][0]['fill']);
+        $this->assertSame([$zone], DB::table('dns_soa')->pluck('id')->map(fn ($id) => (int) $id)->all(), 'no second zone');
+        $records = DB::table('dns_rr')->where('zone', $zone)->get()->map(fn ($rr) => [$rr->name, $rr->type, $rr->data, (int) $rr->aux])->all();
+        $this->assertEqualsCanonicalizing([
+            ['alone.test.', 'NS', 'ns1.target.test.', 0], ['alone.test.', 'NS', 'ns2.target.test.', 0],
+            ['alone.test.', 'A', '203.0.113.20', 0],  // no website to move: the address stays
+            ['vps.alone.test.', 'A', '198.51.100.70', 0], ['alone.test.', 'MX', 'mail.old.test.', 10],
+            ['alone.test.', 'TXT', 'v=spf1 mx a ~all', 0],
+        ], $records);
+        $writes = $this->writes($calls);
+        $this->assertNotContains('POST /dns/soa 201', $writes);
+        $this->assertSame(['POST /dns/records 201' => 4], array_count_values(array_filter($writes, fn ($write) => str_contains($write, '/dns/'))));
+    }
+
+    public function test_a_zone_of_another_client_or_with_records_stops_before_any_write(): void
+    {
+        $this->dnsServer();
+        $this->assignServers('clientA', ['web' => [1], 'db' => [1], 'dns' => [3]]);
+        $zone = $this->startingZone('clientA');
+        [$refused, $calls] = $this->runMigration($this->zoneMigration());
+        $this->assertFalse($refused['ok']);
+        $this->assertStringContainsString('exists in the new ISPConfig (zone ID '.$zone.'), but not for client', $refused['error']);
+        $this->assertSame([], $this->writes($calls));
+
+        DB::table('dns_rr')->delete();
+        DB::table('dns_soa')->delete();
+        $zone = $this->startingZone('clientB');
+        $key = $this->postJson('/api/v1/system/api-keys', ['name' => 'customer', 'client_id' => $this->tenant('clientB')['client_id']],
+            $this->tenantHeaders('admin'))->json('key');
+        $this->postJson('/api/v1/dns/records', ['zone' => $zone, 'name' => 'www', 'type' => 'A', 'data' => '198.51.100.9'], ['X-API-Key' => $key])->assertCreated();
+        [$refused, $calls] = $this->runMigration($this->zoneMigration());
+        $this->assertFalse($refused['ok']);
+        $this->assertStringContainsString('already has records besides the name servers', $refused['error']);
+        $this->assertSame([], $this->writes($calls));
+    }
+
     public function test_a_plesk_alias_zone_kept_in_step_with_the_domain_follows_its_zone(): void
     {
         $this->dnsServer();

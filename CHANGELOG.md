@@ -5,6 +5,21 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `ispcp-migrate --zone example.com CLIENT_ID` copies the **zone of a domain without a website**, from the old ISPConfig
+  or Plesk (`--from plesk`), into a client of the new ISPConfig: usually the domain services account the WHMCS module
+  creates with DNS management, whose zone with only the name servers' records is filled instead of creating a second
+  one (a zone with other records, or of another client, stops before any write). Addresses stay as they are, since
+  there is no website to move; names pointing to the old servers are listed. `--plan` shows the copy.
+- `ispcp-migrate --zones [--from plesk] [--all] [--json]` lists the zones of the old server without a website (`--all`:
+  every zone), where public DNS delegates each one and its zone ID in the new ISPConfig.
+
+### Upgrade notes
+
+- `ispconfig-rest server-tools update --components migration --server <id>` (`source-dns.php` lists zones and reads a
+  zone without a website).
+
 ## [1.14.0] - 2026-12-05
 
 ### Added

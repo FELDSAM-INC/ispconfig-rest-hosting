@@ -149,6 +149,14 @@ class IspDnsApi(FakeApi):
     """The client's hosting addresses and the DNS zone/record writes (with the client's key) for an old ISPConfig website."""
     next_id = 600
 
+    def all(self, path, **query):
+        rows = super().all(path)
+        if 'origin' in query:
+            rows = [row for row in rows if row.get('origin') == query['origin']]
+        if 'zone' in query:
+            rows = [row for row in rows if int(row.get('zone', 0)) == int(query['zone'])]
+        return rows
+
     def get(self, path):
         if path == '/me/hosting-addresses?client_id=3':
             return {'client_id': 3, 'web': [{'server_id': 1, 'server_name': 'web0.target.test', 'is_default': True,
@@ -169,6 +177,45 @@ class IspDnsApi(FakeApi):
             self.rows['%s/%d' % (endpoint, row['id'])] = row
             return row, None
         return super().request(method, endpoint, payload)
+
+
+def check_zones(config):
+    """--zone and --zones on the old ISPConfig: a domain without a website gets its zone; the WHMCS module's starting zone
+    (only the name servers' records) of another one is filled; addresses stay as they are."""
+    sql("""INSERT INTO dbispconfig.dns_soa VALUES (12,'alone.test.','ns0.old.test.','hostmaster.alone.test.',1,7200,540,604800,3600,3600,'Y','N'),
+            (13,'filled.test.','ns0.old.test.','hostmaster.filled.test.',1,7200,540,604800,3600,3600,'Y','N');
+        INSERT INTO dbispconfig.dns_rr VALUES (20,1,12,'alone.test.','NS','ns0.old.test.',0,3600,'Y'), (21,1,12,'alone.test.','A','192.0.2.20',0,3600,'Y'),
+            (22,1,12,'vps','A','198.51.100.70',0,600,'Y'), (23,1,13,'filled.test.','NS','ns0.old.test.',0,3600,'Y'),
+            (24,1,13,'filled.test.','MX','mail.old.test.',10,3600,'Y');""")
+    FakeApi.rows.update({'/dns/soa/700': {'id': 700, 'origin': 'filled.test.', 'active': True, 'sys_groupid': 3},
+                         '/dns/records/701': {'id': 701, 'zone': 700, 'name': 'filled.test.', 'type': 'NS', 'data': 'ns1.target.test.'},
+                         '/dns/records/702': {'id': 702, 'zone': 700, 'name': 'filled.test.', 'type': 'NS', 'data': 'ns2.target.test.'}})
+    public = FakeDns({name: [('NS', 'ns0.old.test')] for name in ('alone.test', 'filled.test', 'example.test')})
+    try:
+        report = m.zone_inventory(config, resolvers=[public.address])
+        listed = {zone['zone']: (zone['website'], zone['dns'], zone['new_zone_id']) for zone in report['zones']}
+        assert listed == {'example.test': (True, 'old', listed['example.test'][2]), 'alias.test': (True, 'none', None),
+                          'alone.test': (False, 'old', None), 'filled.test': (False, 'old', 700)}, listed
+        with tempfile.TemporaryDirectory(prefix='zone-test-') as root:
+            for domain in ('alone.test', 'filled.test'):
+                zone = m.ZoneMigration(config, m.private_directory(Path(root) / domain), domain, 3)
+                zone.resolvers = [public.address]
+                zone.dns_only()
+                assert zone.state['dns']['done'], zone.state['dns']
+    finally:
+        public.close()
+
+    def records(zone_id):
+        return sorted((row['name'], row['type'], m.record_value(row), row.get('ttl')) for key, row in FakeApi.rows.items()
+                      if key.startswith('/dns/records/') and int(row['zone']) == zone_id)
+    alone = [row for key, row in FakeApi.rows.items() if key.startswith('/dns/soa/') and row['origin'] == 'alone.test.']
+    assert len(alone) == 1 and alone[0]['active'] is True, alone
+    # The old web server's address stays: there is no website to move
+    assert records(alone[0]['id']) == [('alone.test.', 'A', '192.0.2.20', 3600), ('alone.test.', 'NS', 'ns1.target.test.', 3600),
+                                       ('alone.test.', 'NS', 'ns2.target.test.', 3600), ('vps.alone.test.', 'A', '198.51.100.70', 600)], records(alone[0]['id'])
+    assert [key for key, row in FakeApi.rows.items() if key.startswith('/dns/soa/') and row['origin'] == 'filled.test.'] == ['/dns/soa/700']
+    assert records(700) == [('filled.test.', 'MX', '10 mail.old.test.', 3600), ('filled.test.', 'NS', 'ns1.target.test.', None),
+                            ('filled.test.', 'NS', 'ns2.target.test.', None)], records(700)
 
 
 def dns_rows():
@@ -334,7 +381,7 @@ def plesk_fixture():
         CREATE TABLE psa.IP_Addresses(id INT, ip_address VARCHAR(64));
         CREATE TABLE psa.DomainsTraffic(dom_id INT, date DATE, http_in BIGINT, http_out BIGINT);
         INSERT INTO psa.domains VALUES (1,'shop.test','vrt_hst',0,0,0,1,1), (2,'_.shop.test','vrt_hst',0,1,1,1,NULL),
-            (3,'blog.shop.test','vrt_hst',0,1,1,1,NULL), (4,'addon.test','vrt_hst',0,1,0,1,3);
+            (3,'blog.shop.test','vrt_hst',0,1,1,1,NULL), (4,'addon.test','vrt_hst',0,1,0,1,3), (5,'alone.example','none',0,0,0,1,4);
         INSERT INTO psa.hosting VALUES (1,'%s/httpdocs',1,'alt-php81-fpm'), (2,'%s/httpdocs',1,'alt-php81-fpm'),
             (3,'%s/httpdocs/blog',1,'alt-php81-fpm'), (4,'%s/addon.test',1,'alt-php81-fpm');
         INSERT INTO psa.sys_users VALUES (1,'shopuser','%s','/usr/local/psa/bin/chrootsh');
@@ -342,13 +389,15 @@ def plesk_fixture():
         INSERT INTO psa.domain_aliases VALUES (1,1,'shop.example',0,'true','true','true',2);
         INSERT INTO psa.dns_zone VALUES (1,'shop.test',0,'master','admin@plesk.test',7200,14400,3600,604800,3600),
             (2,'shop.example',0,'master','admin@plesk.test',7200,14400,3600,604800,3600),
-            (3,'addon.test',0,'master','admin@plesk.test',7200,14400,3600,604800,3600);
+            (3,'addon.test',0,'master','admin@plesk.test',7200,14400,3600,604800,3600),
+            (4,'alone.example',0,'master','admin@plesk.test',3600,14400,3600,604800,3600);
         INSERT INTO psa.dns_recs VALUES (1,1,'NS','shop.test.','ns.plesk.test.','',NULL), (2,1,'A','shop.test.','127.0.0.1','',60),
             (3,1,'CNAME','www.shop.test.','shop.test.','',NULL), (4,1,'MX','shop.test.','mail.provider.test.','10',NULL),
             (5,1,'TXT','shop.test.','v=spf1 +a +mx -all','',NULL), (6,1,'TXT','_dmarc.shop.test.','v=DMARC1; p=none','',NULL),
             (7,1,'A','ftp.shop.test.','198.51.100.7','',NULL), (8,1,'AXFR','','10.0.0.1','',NULL),
             (9,2,'NS','shop.example.','ns.plesk.test.','',NULL), (10,2,'A','shop.example.','127.0.0.1','',NULL),
-            (11,3,'NS','addon.test.','ns.plesk.test.','',NULL);
+            (11,3,'NS','addon.test.','ns.plesk.test.','',NULL), (12,4,'NS','alone.example.','ns.plesk.test.','',NULL),
+            (13,4,'A','alone.example.','127.0.0.1','',NULL), (14,4,'MX','alone.example.','mail.provider.test.','20',NULL);
         INSERT INTO psa.data_bases VALUES (11,'shop_wp','mysql',1,1,NULL), (12,'shop-old_db','mysql',1,1,22), (13,'addon_wp','mysql',1,1,NULL);
         INSERT INTO psa.db_users VALUES (21,'shop_wpuser',11,1), (22,'shop_old',12,1), (23,'shop_wp',13,1);
         INSERT INTO psa.DatabaseServers VALUES (1,'localhost',3306,'mysql');
@@ -548,11 +597,34 @@ def plesk_main():
         assert 'old secret' not in (Path(state) / 'state.json').read_text()
     public.close()
     plesk_subscription(config)
+    plesk_zone(config)
     # Nothing was written on the Plesk side: no option files, sources unchanged.
     assert not set(os.listdir('/tmp')) - temporary, set(os.listdir('/tmp')) - temporary
     assert (PLESK_HOME / 'httpdocs/.user.ini').read_text().startswith("auto_prepend_file = '%s/httpdocs" % PLESK_HOME)
     print('PASS (plesk): --sites, inventory, plan, reads as the subscription user, dumps as the Plesk admin, wildcard, alias redirect, '
           'subdomain folder, inactive cron, old paths rewritten and reviewed, WordPress config, symlinks, DNS zones, final sync')
+
+
+def plesk_zone(config):
+    """--zone and --zones: the zone of a Plesk domain without hosting, into a client of the new ISPConfig, addresses as they are."""
+    public = FakeDns({'alone.example': [('NS', 'ns.plesk.test')], 'shop.test': [('NS', 'ns.plesk.test')]})
+    try:
+        report = m.zone_inventory(config, resolvers=[public.address])
+        listed = {zone['zone']: (zone['website'], zone['dns']) for zone in report['zones']}
+        assert listed['alone.example'] == (False, 'old') and listed['shop.test'] == (True, 'old'), listed
+        with tempfile.TemporaryDirectory(prefix='zone-test-') as state:
+            zone = m.ZoneMigration(config, state, 'alone.example', 3)
+            zone.resolvers = [public.address]
+            zone.dns_only()
+    finally:
+        public.close()
+    soa = [row for key, row in FakeApi.rows.items() if key.startswith('/dns/soa/') and row['origin'] == 'alone.example.']
+    assert len(soa) == 1 and soa[0]['active'] is True, soa
+    records = sorted((row['name'], row['type'], m.record_value(row)) for key, row in FakeApi.rows.items()
+                     if key.startswith('/dns/records/') and row['zone'] == soa[0]['id'])
+    assert records == [('alone.example.', 'A', '127.0.0.1'), ('alone.example.', 'MX', '20 mail.provider.test.'),
+                       ('alone.example.', 'NS', 'ns1.target.test.'), ('alone.example.', 'NS', 'ns2.target.test.')], records
+    print('PASS (plesk --zone): the zone of a domain without hosting, its addresses kept')
 
 
 def plesk_subscription(config):
@@ -835,6 +907,8 @@ def main():
             assert credential_file.stat().st_mode & 0o777 == 0o600
             assert 'source-test-password' not in (Path(state) / 'state.json').read_text()
     public.close()
+    if mode != 'via-web':
+        check_zones(config)
     print('PASS (%s): inventory, plan, provisioning contract, real SSH/rsync/SQL, interrupted import resume, WordPress config, symlinks, ownership, backups, DNS zones, final sync and scoped SQL import' % mode)
 
 

@@ -1476,5 +1476,163 @@ class IspconfigDnsTests(unittest.TestCase):
         self.assertEqual(3, sum(row['t'] == 'zone' for row in rows))
 
 
+
+class ZoneApi:
+    """Admin reads of ZoneMigration: the client's DNS server, the zones and records of the new ISPConfig."""
+
+    def __init__(self, zones=(), records=(), owner=6):
+        self.zones, self.records, self.owner = list(zones), list(records), owner
+
+    def get(self, path):
+        assert path == '/me/hosting-addresses?client_id=6', path
+        # A domain services account: a DNS server, no web server
+        return {'client_id': 6, 'web': [], 'mail': [], 'dns': [{'server_id': 7, 'server_name': 'ns1.target.test', 'is_default': True,
+                'nameservers': [{'name': 'ns1.target.test', 'ipv4': ['192.0.2.53'], 'ipv6': []}, {'name': 'ns2.target.test', 'ipv4': [], 'ipv6': []}]}]}
+
+    def all(self, path, **query):
+        if path == '/dns/soa':
+            return [zone for zone in self.zones if zone['origin'] == query['origin'] and query.get('client_id', self.owner) == self.owner]
+        assert path == '/dns/records' and set(query) == {'zone'}, (path, query)
+        return [record for record in self.records if record['zone'] == query['zone']]
+
+
+ALONE_DNS = {
+    'zones': [isp_zone(8, 'alone.test')],
+    'records': [isp_record(1, 8, 'NS', 'alone.test.', 'ns0.provider.test.'), isp_record(2, 8, 'A', 'alone.test.', ISP_WEB),
+                isp_record(3, 8, 'A', 'vps', '198.51.100.70'), isp_record(4, 8, 'MX', 'alone.test.', 'mail.provider.test.', aux='10'),
+                isp_record(5, 8, 'TXT', 'alone.test.', 'v=spf1 a mx ~all')],
+    'ips': [ISP_WEB, '198.51.100.21'], 'server': None, 'websites': ['shop.test'],
+}
+
+
+class ZoneMigrationTests(unittest.TestCase):
+    def migration(self, api=None, kind='ispconfig', objects=None):
+        migration = object.__new__(m.ZoneMigration)
+        migration.client_id, migration.kind, migration.domain, migration.target = 6, kind, 'alone.test', {'web_server_id': 4}
+        migration.admin = migration.api = api or ZoneApi()
+        migration.state = {'objects': objects or {}}
+        migration.save = lambda: None
+        return migration
+
+    def public(self, *servers):
+        return lambda name: (list(servers), None if servers else 'NXDOMAIN')
+
+    def test_a_domain_without_a_website_keeps_its_addresses(self):
+        plan = self.migration().dns_plan(rows=m.ispconfig_dns_rows(ALONE_DNS), lookup=self.public('ns0.provider.test'))
+        zone, = plan['zones']
+        self.assertEqual((7, ['ns1.target.test', 'ns2.target.test'], None), (plan['server_id'], [s['name'] for s in plan['nameservers']], plan['ipv4']))
+        self.assertEqual({('alone.test.', 'NS', 'ns1.target.test.'), ('alone.test.', 'NS', 'ns2.target.test.'), ('alone.test.', 'A', ISP_WEB),
+                          ('vps.alone.test.', 'A', '198.51.100.70'), ('alone.test.', 'MX', '10 mail.provider.test.'),
+                          ('alone.test.', 'SPF', 'v=spf1 mx a ~all')},
+                         {(record['name'], record['type'], m.record_value(record)) for record in zone['records']})
+        self.assertEqual(([], ['alone.test'], None), (zone['remapped'], [item['name'] for item in zone['kept']], zone.get('fill')))
+        output = io.StringIO()
+        with patch('sys.stdout', output):
+            self.migration().print_dns_plan(plan, when='now')
+        self.assertIn('  alone.test: 6 records\n', output.getvalue())
+        self.assertIn('  alone.test: A/AAAA pointing to servers of the old ISPConfig stay as they are: alone.test\n', output.getvalue())
+        # Delegated elsewhere, or no zone: nothing to create and no DNS server needed
+        api = MagicMock()
+        api.get.side_effect = AssertionError('not asked')
+        for rows, lookup, skipped in ((m.ispconfig_dns_rows(ALONE_DNS), self.public('ns1.registrar.test'),
+                                       "alone.test: public DNS does not use the old ISPConfig's name servers (ns1.registrar.test)"),
+                                      ([], self.public(), 'alone.test: no DNS zone in the old ISPConfig')):
+            plan = self.migration(api).dns_plan(rows=rows, lookup=lookup)
+            self.assertEqual(([], [skipped]), (plan['zones'], plan['skipped']))
+
+    def test_the_zone_with_only_the_name_servers_is_filled(self):
+        starting = [{'id': 1, 'zone': 90, 'name': 'alone.test.', 'type': 'NS', 'data': 'ns1.target.test.'},
+                    {'id': 2, 'zone': 90, 'name': 'alone.test.', 'type': 'NS', 'data': 'ns2.target.test.'}]
+        api = ZoneApi([{'id': 90, 'origin': 'alone.test.'}], starting)
+        plan = self.migration(api).dns_plan(rows=m.ispconfig_dns_rows(ALONE_DNS), lookup=self.public('ns0.provider.test'))
+        zone, = plan['zones']
+        self.assertEqual(90, zone['fill'])
+        self.assertNotIn('NS', [record['type'] for record in zone['records']], 'the zone has the name servers already')
+        counted = self.migration(api)
+        counted.state['dns'] = plan
+        self.assertEqual({'dns_zones': 0, 'dns_records': 4}, counted.dns_counts(), 'no zone for the client limit, only records')
+        # Created by this migration: the records go into that zone, which is neither created nor switched on
+        migration = self.migration(api)
+        migration.use_client_key, migration.verify_dns, migration.api = MagicMock(), MagicMock(), MagicMock()
+        migration.api.get.return_value = {'id': 90, 'origin': 'alone.test.'}
+        migration.api.request.side_effect = [({'id': 100 + index, 'zone': 90}, None) for index in range(4)]
+        with patch('sys.stdout', io.StringIO()) as output:
+            migration.create_dns(plan)
+        calls = migration.api.request.call_args_list
+        self.assertEqual([('POST', '/dns/records')] * 4, [call.args[:2] for call in calls])
+        self.assertEqual({90}, {call.args[2]['zone'] for call in calls})
+        self.assertIn('DNS zone alone.test: 4 records added (zone ID 90)', output.getvalue())
+        self.assertTrue(migration.state['objects']['zone:alone.test']['filled'])
+        # Other records, or another client's zone: stop before any write
+        for api, message in ((ZoneApi([{'id': 90, 'origin': 'alone.test.'}], starting + [{'id': 3, 'zone': 90, 'name': 'www', 'type': 'A', 'data': ISP_WEB}]),
+                              'already has records besides the name servers.* \\(1, e.g. www A\\)'),
+                             (ZoneApi([{'id': 90, 'origin': 'alone.test.'}], starting, owner=9), 'exists in the new ISPConfig \\(zone ID 90\\), but not for client 6')):
+            with self.subTest(message=message), self.assertRaisesRegex(m.MigrationError, message):
+                self.migration(api).dns_plan(rows=m.ispconfig_dns_rows(ALONE_DNS), lookup=self.public('ns0.provider.test'))
+
+    def test_a_website_on_the_old_server_is_pointed_to_its_migration(self):
+        rows = m.ispconfig_dns_rows(dict(ALONE_DNS, websites=['alone.test']))
+        plan = self.migration().dns_plan(rows=rows, lookup=self.public('ns0.provider.test'))
+        self.assertEqual(['alone.test is a website in the old ISPConfig: its addresses stay as they are; ispcp-migrate alone.test '
+                          'CLIENT_ID migrates the website together with its zone'], plan['zones'][0]['notes'])
+
+    def test_plesk_zone_of_a_domain_or_alias_by_name(self):
+        migration = self.migration(kind='plesk')
+        migration.state['inventory'] = None
+        inventory = [{'t': 'domain', 'id': 3, 'name': 'Alone.test', 'htype': 'none', 'dns_zone_id': 41},
+                     {'t': 'domain', 'id': 4, 'name': 'shop.test', 'htype': 'vrt_hst', 'dns_zone_id': 42},
+                     {'t': 'alias', 'id': 1, 'dom_id': 4, 'name': 'shop.example', 'web': 'true', 'dns_zone_id': 43}]
+        dns = [zone_row(41, 'alone.test'), record_row(1, 41, 'NS', 'alone.test.', 'ns.provider.test.'),
+               record_row(2, 41, 'A', 'alone.test.', PLESK_IPV4), {'t': 'ip', 'address': PLESK_IPV4}]
+        requests = []
+
+        def plesk(request, **kwargs):
+            requests.append(request)
+            return json.dumps({'rows': inventory if request['action'] == 'inventory' else dns})
+        migration.plesk = plesk
+        rows = migration.zone_rows()
+        self.assertEqual([{'action': 'inventory'}, {'action': 'dns', 'zones': [41]}], requests)
+        self.assertEqual({'shop.test', 'shop.example'}, {row['name'] for row in rows if row['t'] == 'website'})
+        plan = migration.dns_plan(rows=rows, lookup=self.public('ns.provider.test'))
+        self.assertEqual([('alone.test', 'A', PLESK_IPV4)], [(item['name'], item['type'], item['address']) for item in plan['zones'][0]['kept']])
+        with patch('sys.stdout', io.StringIO()) as output:
+            migration.print_dns_plan(plan, when='now')
+        self.assertIn('  alone.test: A/AAAA pointing to the Plesk server stay as they are: alone.test', output.getvalue())
+
+    def test_zone_options(self):
+        args = m.parse_args(['--simple', 'alone.test', '6', '--zone', '--from', 'plesk', '--plan'])
+        self.assertEqual((True, 'plan', 'plesk'), (args.zone, args.command, args.source_name))
+        for argv in (['--zone', '--dns'], ['--zone', '--sync'], ['--zone', '--php', '8.2'], ['--zone', '--subscription']):
+            with self.subTest(argv=argv), self.assertRaises(SystemExit), patch('sys.stderr', io.StringIO()):
+                m.parse_args(['--simple', 'alone.test', '6'] + argv)
+        args = m.parse_args(['--simple', '--zones', '--from', 'plesk', '--all', '--resolver', '192.0.2.53'])
+        self.assertEqual(('zones', True, [('192.0.2.53', 53)]), (args.command, args.all, args.resolvers))
+
+    def test_the_zones_of_the_old_ispconfig_are_listed(self):
+        result = {'zones': [isp_zone(5, 'shop.test'), isp_zone(8, 'alone.test'), isp_zone(9, 'gone.test', active='N')],
+                  'records': [isp_record(1, 5, 'NS', 'shop.test.', 'ns0.provider.test.'), isp_record(2, 8, 'NS', '', 'ns0.provider.test.'),
+                              isp_record(3, 9, 'NS', 'gone.test.', 'ns0.provider.test.')],
+                  'ips': [], 'server': None, 'websites': ['shop.test']}
+        dns = FakeDns({'shop.test': [('NS', 'ns0.provider.test')], 'alone.test': [('NS', 'ns1.target.test')]})
+        self.addCleanup(dns.close)
+        api = MagicMock()
+        api.all.return_value = [{'id': 90, 'origin': 'alone.test.'}]
+        config = {'source': {'panel_ssh': 'root@old.test'}, 'target': {'api_url': 'https://panel.test', 'api_key_file': '/key'}}
+        with patch.object(m.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, json.dumps(result).encode(), b'')) as run, \
+                patch.object(m, 'Api', return_value=api):
+            report = m.zone_inventory(config, resolvers=[dns.address])
+        self.assertEqual(b'{"list": true}\n', run.call_args.kwargs['input'])
+        self.assertEqual([('alone.test', False, True, 'other', 90), ('gone.test', False, False, 'none', None), ('shop.test', True, True, 'old', None)],
+                         [(zone['zone'], zone['website'], zone['active'], zone['dns'], zone['new_zone_id']) for zone in report['zones']])
+        output = io.StringIO()
+        m.print_zones(report, out=output)
+        self.assertNotIn('shop.test', output.getvalue(), 'the zone of a website moves with the website')
+        self.assertIn('alone.test  no       y   90        ns1.target.test', output.getvalue())
+        self.assertIn('ispcp-migrate --zone ZONE CLIENT_ID\n', output.getvalue())
+        output = io.StringIO()
+        m.print_zones(report, everything=True, out=output)
+        self.assertIn('shop.test', output.getvalue())
+
+
 if __name__ == '__main__':
     unittest.main()
