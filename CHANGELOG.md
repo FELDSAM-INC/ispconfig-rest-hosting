@@ -5,6 +5,8 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.15.1] - 2026-12-05
+
 ### Fixed
 
 - `ispcp-migrate --zone` stopped at the zone the WHMCS module creates when it uses a zone template ("already has records
@@ -12,6 +14,11 @@ versions follow [Semantic Versioning](https://semver.org/).
   servers': the plan lists them, they are deleted only after the confirmation (DMARC first), then the copy is added.
   That is safe because the zone is copied only while public DNS uses the old server's name servers. The zone of
   another client still stops before any write.
+
+### Upgrade notes
+
+- `ispconfig-rest extension:update hosting --tag v1.15.1`, then
+  `ispconfig-rest server-tools update --components migration --server <id>`. No database migration.
 
 ## [1.15.0] - 2026-12-05
 
