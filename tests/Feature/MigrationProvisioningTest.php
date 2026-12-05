@@ -511,6 +511,62 @@ PY;
         $this->assertSame([], $this->writes($calls));
     }
 
+    public function test_a_zone_of_the_old_ispconfig_passes_the_api(): void
+    {
+        $this->dnsServer();
+        $this->setClientLimit('clientB', 'limit_dns_zone', 1);
+        $this->setClientLimit('clientB', 'limit_dns_record', 20);
+        $request = $this->migration([]);
+        // source-dns.php's output (string columns), with names and targets as the old ISPConfig's forms store them.
+        $record = fn (int $id, string $type, string $name, string $data, int $aux = 0, string $active = 'Y'): array => ['id' => (string) $id,
+            'zone' => '10', 'name' => $name, 'type' => $type, 'data' => $data, 'aux' => (string) $aux, 'ttl' => '3600', 'active' => $active];
+        $request['dns'] = ['source_dns' => [
+            'zones' => [['id' => '10', 'origin' => 'migrated-shop.test.', 'ns' => 'ns0.old.test.', 'mbox' => 'hostmaster.migrated-shop.test.',
+                'refresh' => '7200', 'retry' => '540', 'expire' => '604800', 'minimum' => '3600', 'ttl' => '3600', 'active' => 'Y',
+                'dnssec_wanted' => 'N']],
+            'records' => [
+                $record(1, 'NS', 'migrated-shop.test.', 'ns0.old.test.'), $record(2, 'NS', 'migrated-shop.test.', 'ns1.old.test.'),
+                $record(3, 'A', 'migrated-shop.test.', '203.0.113.20'), $record(4, 'A', 'www', '203.0.113.20'),
+                $record(5, 'A', 'other', '203.0.113.20'), $record(6, 'MX', 'migrated-shop.test.', 'mail.old.test.', 10),
+                $record(7, 'SRV', '_imaps._tcp', '0 993 mail.old.test.', 5), $record(8, 'TXT', 'migrated-shop.test.', 'v=spf1 mx a ~all'),
+                $record(9, 'TXT', 'default._domainkey', '"'.substr(self::DKIM, 0, 200).'" "'.substr(self::DKIM, 200).'"'),
+                $record(10, 'TXT', '_dmarc', 'v=DMARC1; p=none; rua=mailto:dmarc@migrated-shop.test'),
+                $record(11, 'CAA', 'migrated-shop.test.', '0 issue "letsencrypt.org"'),
+                $record(12, 'CAA', 'migrated-shop.test.', '0 iodef "mailto:security@migrated-shop.test"'),
+                $record(13, 'CNAME', 'ftp', 'migrated-shop.test.'), $record(14, 'A', 'test', '198.51.100.9', 0, 'N'),
+            ],
+            'ips' => ['*', '203.0.113.20'], 'server' => null,
+            'websites' => ['migrated-shop.test', 'migrated-alias.test', 'other.migrated-shop.test'],
+        ], 'public' => ['migrated-shop.test' => ['ns0.old.test', 'ns1.old.test']]];
+        $request['dns_only'] = true;
+
+        [$result, $calls] = $this->runMigration($request);
+
+        $this->assertTrue($result['ok'], $result['error'] ?? '');
+        $dns = $result['state']['dns'];
+        $this->assertTrue($dns['done']);
+        $this->assertSame(['test.migrated-shop.test A 198.51.100.9 (switched off in the old ISPConfig, not copied)'], $dns['zones'][0]['manual']);
+        $this->assertSame(['migrated-alias.test: no DNS zone in the old ISPConfig'], $dns['skipped']);
+        $zone = DB::table('dns_soa')->sole();
+        $this->assertSame(['migrated-shop.test.', 'ns1.target.test.', 'hostmaster.migrated-shop.test.', 'Y', 3, 7200, 540],
+            [$zone->origin, $zone->ns, $zone->mbox, $zone->active, (int) $zone->server_id, (int) $zone->refresh, (int) $zone->retry]);
+        $records = DB::table('dns_rr')->where('zone', $zone->id)->get()
+            ->map(fn ($rr) => [$rr->name, $rr->type, $rr->data, (int) $rr->aux, $rr->active])->all();
+        $this->assertEqualsCanonicalizing([
+            ['migrated-shop.test.', 'NS', 'ns1.target.test.', 0, 'Y'], ['migrated-shop.test.', 'NS', 'ns2.target.test.', 0, 'Y'],
+            ['migrated-shop.test.', 'A', '198.51.100.119', 0, 'Y'], ['www.migrated-shop.test.', 'A', '198.51.100.119', 0, 'Y'],
+            ['other.migrated-shop.test.', 'A', '203.0.113.20', 0, 'Y'],  // a website of its own on the old server
+            ['migrated-shop.test.', 'MX', 'mail.old.test.', 10, 'Y'], ['_imaps._tcp.migrated-shop.test.', 'SRV', '0 993 mail.old.test.', 5, 'Y'],
+            ['migrated-shop.test.', 'TXT', 'v=spf1 mx a ~all', 0, 'Y'], ['default._domainkey.migrated-shop.test.', 'TXT', self::DKIM, 0, 'Y'],
+            ['_dmarc.migrated-shop.test.', 'TXT', 'v=DMARC1; p=none; rua=mailto:dmarc@migrated-shop.test', 0, 'Y'],
+            ['migrated-shop.test.', 'CAA', '0 issue "letsencrypt.org"', 0, 'Y'],
+            ['migrated-shop.test.', 'CAA', '0 iodef "mailto:security@migrated-shop.test"', 0, 'Y'],
+            ['ftp.migrated-shop.test.', 'CNAME', 'migrated-shop.test.', 0, 'Y'],
+        ], $records);
+        $this->assertSame([], $this->rejectedZoneWrites('migrated-shop.test.'));
+        $this->assertNotContains('POST /dns/records 422', $this->writes($calls));
+    }
+
     public function test_a_plesk_alias_zone_kept_in_step_with_the_domain_follows_its_zone(): void
     {
         $this->dnsServer();

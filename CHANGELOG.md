@@ -5,6 +5,28 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `ispcp-migrate` copies the **DNS zones of an old ISPConfig website** too, as it does for Plesk: the zones of the
+  domain, its aliases and subdomains with a zone of their own that public DNS delegates to the old ISPConfig are
+  recreated on the client's DNS server once the copy is complete, with the new name servers and the new web
+  server's addresses instead of the old web server's. Names of other websites of the old ISPConfig keep the old
+  address until their own migration; records switched off, unsupported record types and DNSSEC are listed for the
+  operator. CAA records are copied (old ISPConfig). `--dns` creates only the zones, e.g. of a website migrated
+  before; `--no-dns` migrates without them. The old panel is read with a new helper (`source-dns.php`, SELECT only).
+
+### Changed
+
+- The DNS plan asks for the client's DNS server only when a zone is to be created, so a client without a DNS server
+  can migrate a website whose zones are hosted elsewhere without `--no-dns`.
+
+### Upgrade notes
+
+- `ispconfig-rest extension:update hosting --tag <version>`, then
+  `ispconfig-rest server-tools update --components migration --server <id>` (new helper `source-dns.php`). No
+  database migration. An unfinished migration of an old ISPConfig website now creates its zones after the copy;
+  `--no-dns` keeps the old behaviour.
+
 ## [1.13.0] - 2026-11-14
 
 ### Changed

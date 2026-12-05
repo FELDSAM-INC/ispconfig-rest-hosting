@@ -1096,7 +1096,7 @@ class HostingApi:
 
 class PleskDnsTests(unittest.TestCase):
     def zone(self, records=SHOP_RECORDS, **values):
-        return m.nova_zone(zone_row(31, 'shop.test', **values), records, plesk_addresses={PLESK_IPV4, PLESK_IPV6},
+        return m.nova_zone(zone_row(31, 'shop.test', **values), records, source_addresses={PLESK_IPV4, PLESK_IPV6},
                            ipv4=NOVA_IPV4, ipv6=NOVA_IPV6, nameservers=['ns1.target.test', 'ns2.target.test'])
 
     def test_zone_copy_changes_only_the_name_servers_and_the_plesk_addresses(self):
@@ -1136,13 +1136,13 @@ class PleskDnsTests(unittest.TestCase):
         records = [record_row(1, 40, 'NS', 'provider.test.', 'ns.provider.test.'), record_row(2, 40, 'A', 'ns.provider.test.', PLESK_IPV4),
                    record_row(3, 40, 'A', 'www.provider.test.', PLESK_IPV4), record_row(4, 40, 'AAAA', 'www.provider.test.', PLESK_IPV6)]
         zone = m.nova_zone(zone_row(40, 'provider.test', email='Jana.Novak@provider.test', ttl=30), records,
-                           plesk_addresses={PLESK_IPV4, PLESK_IPV6}, ipv4=NOVA_IPV4, ipv6=None, nameservers=['ns1.target.test'])
+                           source_addresses={PLESK_IPV4, PLESK_IPV6}, ipv4=NOVA_IPV4, ipv6=None, nameservers=['ns1.target.test'])
         self.assertEqual({('ns.provider.test.', PLESK_IPV4), ('www.provider.test.', NOVA_IPV4)},
                          {(record['name'], record['data']) for record in zone['records'] if record['type'] == 'A'})
         self.assertEqual(['www.provider.test AAAA %s (the new web server has no IPv6 address)' % PLESK_IPV6], zone['manual'])
         self.assertEqual(('jana.novak.provider.test.', 60), (zone['soa']['mbox'], zone['soa']['ttl']))
         self.assertEqual('hostmaster.provider.test.', m.nova_zone(zone_row(40, 'provider.test', email='x y@z'), records,
-                         plesk_addresses=set(), ipv4=None, ipv6=None, nameservers=['ns1.target.test'])['soa']['mbox'])
+                         source_addresses=set(), ipv4=None, ipv6=None, nameservers=['ns1.target.test'])['soa']['mbox'])
 
     def test_spf_and_dmarc_become_the_fields_of_their_ispconfig_records_or_are_left_to_the_operator(self):
         fields = m.spf_fields('v=spf1 +a +mx +a:plesk.example.net ip4:192.0.2.0/24 ip6:2001:db8::1 include:_spf.provider.test ~all')
@@ -1320,9 +1320,6 @@ class PleskDnsTests(unittest.TestCase):
             migration.dns_only()
         migration.create_dns.assert_called_once_with(plan)
         self.assertEqual(2, migration.release_client_key.call_count)  # the client key is switched off in every case
-        migration.kind = 'ispconfig'
-        with self.assertRaisesRegex(m.MigrationError, '--dns creates the DNS zones of a Plesk website'):
-            migration.dns_only()
 
     def test_dns_options(self):
         self.assertTrue(m.parse_args(['--simple', 'shop.test', '6', '--from', 'plesk', '--dns']).dns)
@@ -1332,6 +1329,151 @@ class PleskDnsTests(unittest.TestCase):
             with self.subTest(argv=argv), self.assertRaises(SystemExit), patch('sys.stderr', io.StringIO()):
                 m.parse_args(['--simple', 'shop.test', '6'] + argv)
         self.assertEqual('dns', m.parse_args(['dns', '--config', 'c', '--domain', 'shop.test', '--client-id', '6', '--state', 's']).command)
+
+
+
+ISP_WEB = '203.0.113.20'
+
+
+def isp_zone(id, origin, **values):
+    return dict({'id': str(id), 'origin': origin + '.', 'ns': 'ns0.provider.test.', 'mbox': 'hostmaster.provider.test.',
+                 'refresh': '7200', 'retry': '540', 'expire': '604800', 'minimum': '3600', 'ttl': '3600', 'active': 'Y',
+                 'dnssec_wanted': 'N'}, **values)
+
+
+def isp_record(id, zone, kind, name, data, aux='0', ttl='3600', active='Y'):
+    return {'id': str(id), 'zone': str(zone), 'name': name, 'type': kind, 'data': data, 'aux': aux, 'ttl': ttl, 'active': active}
+
+
+# source-dns.php output (string columns): relative and absolute names as the old ISPConfig's forms store them.
+ISP_DNS = {
+    'zones': [isp_zone(5, 'shop.test'), isp_zone(6, 'shop.example', dnssec_wanted='Y'), isp_zone(7, 'off.test', active='N')],
+    'records': [
+        isp_record(1, 5, 'NS', 'shop.test.', 'ns0.provider.test.'), isp_record(2, 5, 'NS', '', 'ns1.provider.test.'),
+        isp_record(3, 5, 'A', 'shop.test.', ISP_WEB), isp_record(4, 5, 'A', 'www', ISP_WEB, ttl='0'),
+        isp_record(5, 5, 'A', 'mail', '198.51.100.7'), isp_record(6, 5, 'CNAME', 'ftp', 'shop.test.'),
+        isp_record(7, 5, 'CNAME', 'webmail', 'mail'), isp_record(8, 5, 'MX', 'shop.test.', 'mail.shop.test.', aux='10'),
+        isp_record(9, 5, 'SRV', '_imaps._tcp', '0 993 mail.provider.test.', aux='5'),
+        isp_record(10, 5, 'TXT', 'shop.test.', 'v=spf1 mx a ~all'),
+        isp_record(11, 5, 'TXT', 'default._domainkey', '"v=DKIM1; t=s; " "p=MIIB"'),
+        isp_record(12, 5, 'CAA', 'shop.test.', '0 issue "letsencrypt.org"'),
+        isp_record(13, 5, 'A', 'old', '198.51.100.9', active='N'),
+        isp_record(14, 5, 'A', 'other', ISP_WEB), isp_record(15, 5, 'A', 'www.other', ISP_WEB),
+        isp_record(16, 5, 'AAAA', 'shop.test.', '2001:db8:20::20'), isp_record(17, 5, 'TLSA', '_443._tcp', '3 1 1 ab'),
+        isp_record(20, 6, 'NS', 'shop.example.', 'ns0.provider.test.'), isp_record(21, 6, 'A', '@', ISP_WEB),
+        isp_record(30, 9, 'A', 'stray', ISP_WEB),
+    ],
+    'ips': ['*', ISP_WEB, '2001:db8:20::20'], 'server': 'web0.provider.test',
+    'websites': ['shop.test', 'shop.example', 'blog.shop.test', 'other.shop.test', 'elsewhere.test'],
+}
+ISP_INVENTORY = {'site': {'domain_id': '4', 'domain': 'shop.test', 'server_id': '1'},
+                 'children': [{'domain_id': '5', 'domain': 'shop.example', 'type': 'alias'},
+                              {'domain_id': '6', 'domain': 'blog.shop.test', 'type': 'subdomain'},
+                              {'domain_id': '7', 'domain': 'gone.example', 'type': 'alias'}]}
+
+
+class IspconfigDnsTests(unittest.TestCase):
+    def test_records_of_the_old_ispconfig_in_the_zone_copy(self):
+        rows = m.ispconfig_dns_rows(ISP_DNS)
+        self.assertEqual({'t': 'zone', 'id': 5, 'name': 'shop.test', 'type': 'master', 'status': 0, 'email': 'hostmaster@provider.test',
+                          'ttl': 3600, 'refresh': 7200, 'retry': 540, 'expire': 604800, 'minimum': 3600, 'dnssec': False}, rows[0])
+        self.assertEqual((16, True), (rows[2]['status'], rows[1]['dnssec']))
+        self.assertEqual([ISP_WEB, '2001:db8:20::20'], [row['address'] for row in rows if row['t'] == 'ip'])
+        self.assertNotIn(30, [row['id'] for row in rows if row['t'] == 'record'])  # a record of a zone not read
+        zone = m.nova_zone(rows[0], [row for row in rows if row['t'] == 'record' and row['zone_id'] == 5],
+                           source_addresses={ISP_WEB, '2001:db8:20::20'}, ipv4=NOVA_IPV4, ipv6=NOVA_IPV6,
+                           nameservers=['ns1.target.test', 'ns2.target.test'], keep={'other.shop.test', 'www.other.shop.test'})
+        found = {(record['name'], record['type'], m.record_value(record)) for record in zone['records']}
+        self.assertEqual({
+            ('shop.test.', 'NS', 'ns1.target.test.'), ('shop.test.', 'NS', 'ns2.target.test.'),
+            ('shop.test.', 'A', NOVA_IPV4), ('www.shop.test.', 'A', NOVA_IPV4), ('shop.test.', 'AAAA', NOVA_IPV6),
+            ('mail.shop.test.', 'A', '198.51.100.7'), ('ftp.shop.test.', 'CNAME', 'shop.test.'),
+            ('webmail.shop.test.', 'CNAME', 'mail.shop.test.'), ('shop.test.', 'MX', '10 mail.shop.test.'),
+            ('_imaps._tcp.shop.test.', 'SRV', '5 0 993 mail.provider.test.'), ('shop.test.', 'SPF', 'v=spf1 mx a ~all'),
+            ('default._domainkey.shop.test.', 'DKIM', 'v=DKIM1; t=s; p=MIIB'), ('shop.test.', 'CAA', '0 issue "letsencrypt.org"'),
+            ('other.shop.test.', 'A', ISP_WEB), ('www.other.shop.test.', 'A', ISP_WEB),
+        }, found)
+        caa = next(record for record in zone['records'] if record['type'] == 'CAA')
+        self.assertEqual({'type': 'CAA', 'name': 'shop.test.', 'caa_flag': 0, 'caa_type': 'issue', 'ca_issuer': 'letsencrypt.org',
+                          'ttl': 3600, 'active': True}, caa)
+        # A TTL of 0 is the zone's; ISPConfig writes SPF in its own order, here the same.
+        self.assertEqual(3600, next(record['ttl'] for record in zone['records'] if record['name'] == 'www.shop.test.'))
+        self.assertEqual([], zone['rewritten'])
+        self.assertEqual([('other.shop.test', 'A'), ('www.other.shop.test', 'A')], [(item['name'], item['type']) for item in zone['kept']])
+        self.assertEqual([('shop.test', 'A'), ('shop.test', 'AAAA'), ('www.shop.test', 'A')],
+                         sorted((item['name'], item['type']) for item in zone['remapped']))
+        self.assertEqual(['_443._tcp.shop.test TLSA 3 1 1 ab (TLSA records are not copied)',
+                          'old.shop.test A 198.51.100.9 (switched off in the old ISPConfig, not copied)'], sorted(zone['manual']))
+        self.assertEqual(('ns1.target.test.', 'hostmaster.provider.test.'), (zone['soa']['ns'], zone['soa']['mbox']))
+
+    def test_quoted_text_srv_without_weight_and_caa_the_api_cannot_hold(self):
+        rows = m.ispconfig_dns_rows({'zones': [isp_zone(5, 'shop.test')], 'ips': [], 'websites': [], 'records': [
+            isp_record(1, 5, 'TXT', 'a', 'say "hi"'), isp_record(2, 5, 'SRV', '_sip._udp', 'sip.shop.test.', aux='10'),
+            isp_record(3, 5, 'CAA', '@', '0 issue "x\\"y"'), isp_record(4, 5, 'MX', '@', 'mail', aux='20')]})
+        zone = m.nova_zone(rows[0], rows[1:], source_addresses=set(), ipv4=None, ipv6=None, nameservers=['ns1.target.test'])
+        self.assertEqual({('shop.test.', 'MX', '20 mail.shop.test.'), ('shop.test.', 'NS', 'ns1.target.test.')},
+                         {(record['name'], record['type'], m.record_value(record)) for record in zone['records']})
+        self.assertEqual(3, len(zone['manual']), zone['manual'])
+
+    def migration(self, objects=None):
+        migration = object.__new__(m.Migration)
+        migration.client_id, migration.kind, migration.domain, migration.target = 6, 'ispconfig', 'shop.test', {'web_server_id': 4}
+        migration.admin = migration.api = HostingApi()
+        migration.state = {'objects': objects or {}, 'inventory': ISP_INVENTORY}
+        migration.save = lambda: None
+        return migration
+
+    def test_zones_of_the_website_and_its_aliases_that_public_dns_delegates_to_the_old_ispconfig(self):
+        rows = m.ispconfig_dns_rows(ISP_DNS)
+        public = {'shop.test': (['ns0.provider.test', 'ns1.provider.test'], None), 'shop.example': (['ns0.provider.test'], None)}
+        migration = self.migration()
+        plan = migration.dns_plan(rows=rows, lookup=public.get)
+        self.assertEqual(['shop.test', 'shop.example'], [zone['origin'] for zone in plan['zones']])
+        self.assertEqual((7, ['ns1.target.test', 'ns2.target.test']), (plan['server_id'], [server['name'] for server in plan['nameservers']]))
+        # Other websites of the old ISPConfig keep its address; the alias and blog are this website's.
+        self.assertEqual(['other.shop.test', 'www.other.shop.test'], [item['name'] for item in plan['zones'][0]['kept']])
+        self.assertEqual(['shop.example'], [item['name'] for item in plan['zones'][1]['remapped']])
+        self.assertEqual(['gone.example: no DNS zone in the old ISPConfig'], plan['skipped'])
+        output = io.StringIO()
+        with patch('sys.stdout', output):
+            migration.print_dns_plan(plan, when='when the copy is complete')
+        for line in ("  shop.test: 15 records; A/AAAA of the old web server (2001:db8:20::20 -> %s, %s -> %s) become the new web "
+                     "server's for: shop.test, www.shop.test" % (NOVA_IPV6, ISP_WEB, NOVA_IPV4),
+                     '  shop.test: websites of their own in the old ISPConfig keep the old address until they are migrated: '
+                     'other.shop.test, www.other.shop.test',
+                     "  shop.example: DNSSEC is on in the old ISPConfig and the new zone is not signed: remove the domain's DS record",
+                     'DNS zone not created: gone.example: no DNS zone in the old ISPConfig'):
+            self.assertIn(line, output.getvalue())
+        # Delegated elsewhere or switched off: nothing to create, and the client's DNS server is not needed.
+        public = {'shop.test': (['ns1.registrar.test'], None), 'shop.example': ([], 'NXDOMAIN')}
+        migration.admin = MagicMock()
+        migration.admin.all.return_value = []
+        plan = migration.dns_plan(rows=rows, lookup=public.get)
+        migration.admin.get.assert_not_called()
+        self.assertEqual(([], []), (plan['zones'], plan['nameservers']))
+        self.assertEqual(["shop.test: public DNS does not use the old ISPConfig's name servers (ns1.registrar.test)",
+                          "shop.example: public DNS does not use the old ISPConfig's name servers (NXDOMAIN)",
+                          'gone.example: no DNS zone in the old ISPConfig'], plan['skipped'])
+        with patch('sys.stdout', io.StringIO()) as output:
+            migration.print_dns_plan(plan, when='now')
+        self.assertIn('DNS zones: none to create', output.getvalue())
+
+    def test_the_old_panel_is_asked_for_the_names_of_the_website(self):
+        migration = self.migration()
+        migration.source, migration.directory = {'panel_ssh': 'root@old-panel.test'}, Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, migration.directory)
+        migration.resolvers = []
+        sent = {}
+
+        def execute(argv, *, data=None, output=None, error_path=None):
+            sent.update(json.loads(data), host=argv[-2])
+            return json.dumps(dict(ISP_DNS, server=None)).encode()
+        inventory = dict(ISP_INVENTORY, children=ISP_INVENTORY['children'] + [{'domain': 'žltý.test', 'type': 'alias'}])
+        with patch.object(m, 'execute', execute):
+            rows = migration.ispconfig_dns(inventory)
+        self.assertEqual({'names': ['blog.shop.test', 'gone.example', 'shop.example', 'shop.test'], 'domain_id': 4,
+                          'host': 'root@old-panel.test'}, sent)
+        self.assertEqual(3, sum(row['t'] == 'zone' for row in rows))
 
 
 if __name__ == '__main__':

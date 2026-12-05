@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Runs the real Migration.preflight() and provision() (and the DNS zones of a Plesk website) for MigrationProvisioningTest.
+"""Runs the real Migration.preflight() and provision() (and the DNS zones of a website) for MigrationProvisioningTest.
 
 Every REST call is written to stdout as one JSON line and answered on stdin by
 the PHP test, which dispatches it to the actual API controllers. SSH, file and
@@ -68,9 +68,11 @@ def main():
                     migration.preflight()
                     migration.provision()
                 if request.get('dns'):
-                    # Plesk's zone rows and public DNS are given; the zones are planned and created by the shipped code.
+                    # Plesk's zone rows (or source-dns.php's output of the old ISPConfig) and public DNS are given; the
+                    # zones are planned and created by the shipped code.
                     public = request['dns']['public']
-                    plan = migration.prepare_dns(rows=request['dns']['rows'],
+                    rows = request['dns']['rows'] if 'rows' in request['dns'] else m.ispconfig_dns_rows(request['dns']['source_dns'])
+                    plan = migration.prepare_dns(rows=rows,
                                                  lookup=lambda name: (public.get(name, []), None if name in public else 'NXDOMAIN'))
                     m.check_counts(migration.usage_summary(), migration.dns_counts())
                     migration.create_dns(plan)

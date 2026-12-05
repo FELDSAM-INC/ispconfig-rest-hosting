@@ -429,7 +429,35 @@ keeping the pre-sync target in `STATE/round-NNN/before/`. Custom configurations 
 interrupted round using the ordinary two-argument command, without `--sync`. `--status` displays saved progress.
 
 After testing the final copy, arrange certificates/HTTPS and switch DNS separately. Keep the old copy available
-for recovery until verified. Mail, DNS, cron and other services remain separate migration steps.
+for recovery until verified. Mail, the DNS switch, cron and other services remain separate migration steps.
+
+### DNS zones
+
+The zones of the website's domain, its aliases and its subdomains with a zone of their own that the old ISPConfig
+serves are recreated on the client's DNS server in the new ISPConfig, as for Plesk (see *Migrating from Plesk*).
+A zone is copied when it is active in the old ISPConfig and its NS records in public DNS (the resolvers of `--sites`)
+include one of its own NS records there. Zones hosted elsewhere, a domain without a zone in the old ISPConfig and
+zones that already exist in the new ISPConfig are listed and left alone. The copy keeps every record, TTL and the
+SOA timers, except:
+
+- the zone's NS records and the SOA primary become the name servers of the client's DNS server;
+- A and AAAA records with an address of the old web server become the new web server's IPv4/IPv6 address. The old
+  addresses are the server's addresses in the old ISPConfig, the website's own address and the addresses of the
+  server's name in public DNS. Names of **other websites** of the old ISPConfig in the zone (e.g. `shop.example.com`
+  as a website of its own) keep the old address until their own migration, and the plan lists them;
+- SPF and DMARC become ISPConfig's SPF and DMARC records, as for Plesk; DKIM is copied verbatim, with a key pasted
+  in quoted parts joined into one; CAA records stay CAA records;
+- records switched off in the old ISPConfig, other record types (TLSA, SSHFP, DS, …) and values the new ISPConfig
+  refuses are listed as `MANUAL`;
+- a zone with DNSSEC on gets a plan note: the new zone is not signed, so remove the domain's DS record at the
+  registrar and wait for its TTL before changing the name servers.
+
+The zones are read on the old panel (`source-dns.php`, SELECT statements only) and created once the copy is complete:
+each zone inactive, then its records, then switched on. The client's DNS server is needed only when there is a zone
+to create. Nothing changes for visitors until the domain's name servers are changed at its registrar to the ones
+the plan prints. `--no-dns` migrates without the zones. For a website copied by an earlier version, run
+`ispcp-migrate example.com 123 --plan --dns` to see its zones and `ispcp-migrate example.com 123 --dns` to create
+them; the migration's state directory is reused.
 
 ### Batch and existing manual migrations
 
@@ -518,7 +546,10 @@ The integration test installs through the server-tools remote dispatcher, checks
 rejects concurrent updates and destination symlinks, and runs both source transports with real SSH, rsync, PHP and MariaDB.
 The web-mediated variant uses local destination file access with an unreachable destination SSH hostname,
 checks rejection of a wrong local ISPConfig server ID, and exercises backup, publication, recovery and final sync
-under the website user's privileges. The direct-source variant also covers remote destination access.
+under the website user's privileges. The direct-source variant also covers remote destination access and the DNS
+zone of the website that public DNS delegates to the old ISPConfig (read by `source-dns.php`; the old web server's
+address from its name in public DNS becomes the new one's, another website's keeps it, a record switched off and an
+alias zone delegated elsewhere are left out); the web-mediated schema has no DNS tables.
 The web-mediated variant checks TCP export with a limited SQL account, different web/DB server IDs, both credential
 sources, rejection of public credential files and rejection of source imports. It also checks source schemas
 with and without `server_php_id`, useful diagnostics for missing required columns, inventory,
@@ -544,6 +575,8 @@ stop the other), and that nothing is written on the Plesk side. `MigrationProvis
 wildcard and cron limits that stop before any write, the PHP versions of the website and its subdomain, and DNS
 zones with SPF, DMARC, DKIM, MX, SRV and delegation records (created inactive, switched on complete, checked by
 replaying the journal like ISPConfig's DNS server, and the client's DNS zone limit), and an alias zone kept in step
-with the domain's through the alias's DNS synchronization.
+with the domain's through the alias's DNS synchronization. It also creates a zone of the old ISPConfig from
+`source-dns.php`'s output through the real API: relative names, MX and SRV priorities, a DKIM key in quoted parts,
+DMARC, CAA, another website's address kept and a record switched off left out.
 These tests are **not a live ISPConfig instance**. A first production migration must
 start with `plan` and an application test before DNS changes.

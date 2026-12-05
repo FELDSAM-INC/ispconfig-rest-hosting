@@ -145,6 +145,36 @@ class FakeApi:
         return row, None
 
 
+class IspDnsApi(FakeApi):
+    """The client's hosting addresses and the DNS zone/record writes (with the client's key) for an old ISPConfig website."""
+    next_id = 600
+
+    def get(self, path):
+        if path == '/me/hosting-addresses?client_id=3':
+            return {'client_id': 3, 'web': [{'server_id': 1, 'server_name': 'web0.target.test', 'is_default': True,
+                                             'ipv4': ['192.0.2.104'], 'ipv6': []}], 'mail': [],
+                    'dns': [{'server_id': 9, 'server_name': 'ns1.target.test', 'is_default': True,
+                             'nameservers': [{'name': 'ns1.target.test', 'ipv4': [], 'ipv6': []},
+                                             {'name': 'ns2.target.test', 'ipv4': [], 'ipv6': []}]}]}
+        return super().get(path)
+
+    def request(self, method, endpoint, payload):
+        if endpoint.startswith('/dns/'):
+            assert self.key == 'test-scoped-key', 'DNS zones belong to the client'
+            if method == 'PUT':
+                self.rows[endpoint].update(payload)
+                return self.rows[endpoint], None
+            IspDnsApi.next_id += 1
+            row = dict(payload, id=IspDnsApi.next_id, sys_groupid=3)
+            self.rows['%s/%d' % (endpoint, row['id'])] = row
+            return row, None
+        return super().request(method, endpoint, payload)
+
+
+def dns_rows():
+    return sorted((row['name'], row['type'], m.record_value(row)) for key, row in FakeApi.rows.items() if key.startswith('/dns/records/'))
+
+
 def check_sites(config, mode):
     """--sites: source-sites.php over real SSH and MariaDB, then DNS through a local resolver.
 
@@ -649,9 +679,28 @@ def main():
         sql('UPDATE dbispconfig.web_domain SET server_php_id=17 WHERE domain_id=4;')
     check_sites(config, mode)
     # Check the remote PHP helper's inventory before substituting REST.
-    m.Api = FakeApi
+    m.Api = IspDnsApi
+    if mode != 'via-web':
+        # The old ISPConfig's DNS (direct mode; the via-web schema has no DNS tables): the website's zone, delegated
+        # to the old name server, an alias zone delegated elsewhere and a website of its own in the zone.
+        sql("""CREATE TABLE dbispconfig.dns_soa(id INT, origin VARCHAR(255), ns VARCHAR(255), mbox VARCHAR(255), serial INT,
+                refresh INT, retry INT, expire INT, minimum INT, ttl INT, active ENUM('N','Y'), dnssec_wanted ENUM('Y','N'));
+            INSERT INTO dbispconfig.dns_soa VALUES (10,'example.test.','ns0.old.test.','hostmaster.example.test.',1,7200,540,604800,3600,3600,'Y','N'),
+                (11,'alias.test.','ns0.old.test.','hostmaster.alias.test.',1,7200,540,604800,3600,3600,'Y','N');
+            CREATE TABLE dbispconfig.dns_rr(id INT, server_id INT, zone INT, name VARCHAR(255), type ENUM('A','AAAA','CNAME','MX','NS','TXT'),
+                data TEXT, aux INT, ttl INT, active ENUM('N','Y'));
+            INSERT INTO dbispconfig.dns_rr VALUES (1,1,10,'example.test.','NS','ns0.old.test.',0,3600,'Y'),
+                (2,1,10,'example.test.','A','192.0.2.20',0,3600,'Y'), (3,1,10,'www','CNAME','example.test.',0,3600,'Y'),
+                (4,1,10,'example.test.','MX','mail.old.test.',10,3600,'Y'), (5,1,10,'example.test.','TXT','v=spf1 mx a ~all',0,3600,'Y'),
+                (6,1,10,'shop','A','192.0.2.20',0,3600,'Y'), (7,1,10,'test','A','192.0.2.30',0,3600,'N'),
+                (8,1,11,'alias.test.','NS','ns0.old.test.',0,3600,'Y'), (9,1,11,'alias.test.','A','192.0.2.20',0,3600,'Y');
+            INSERT INTO dbispconfig.web_domain VALUES (6,1,'shop.example.test','vhost','/var/www/clients/client7/web6','web6','client7','php-fpm',0,'www',1024,-1,'y',0,'','');""")
+    # Public DNS: the old web server's name (server "localhost" in the fixture) and the zones' name servers.
+    public = FakeDns({'localhost': [('A', '192.0.2.20')], 'example.test': [('NS', 'ns0.old.test')],
+                      'alias.test': [('NS', 'ns1.registrar.test')]})
     with tempfile.TemporaryDirectory(prefix='migration-test-') as state:
         migration = m.Migration(config, state, 'example.test', 3)
+        migration.resolvers = [public.address]
         assert migration.local_web == (mode == 'via-web')
         if mode == 'via-web':
             # A mistaken local destination must fail before provisioning anything.
@@ -721,8 +770,26 @@ def main():
         # Fake provisioning respects real ISPConfig's traversable root.
         target_root.chmod(0o755)
         migration = m.Migration(config, state, 'example.test', 3)
+        migration.resolvers = [public.address]
+        assert not dns_rows(), 'DNS zones only once the copy is complete'
         migration.run(source_quiesced=True)
         assert migration.state['phase'] == 'copied'
+        zones = {row['origin']: row for key, row in FakeApi.rows.items() if key.startswith('/dns/soa/')}
+        dns = migration.state['dns']
+        if mode == 'via-web':
+            assert not zones and dns['skipped'] == ['example.test: no DNS zone in the old ISPConfig',
+                                                    'alias.test: no DNS zone in the old ISPConfig'], (zones, dns)
+        else:
+            assert list(zones) == ['example.test.'] and zones['example.test.']['active'] is True, zones
+            assert (zones['example.test.']['ns'], zones['example.test.']['server_id']) == ('ns1.target.test.', 9), zones
+            # The old web server's address (its name in public DNS) becomes the new one's; shop.example.test is a website
+            # of its own on the old server and keeps it; a record switched off is left out.
+            assert dns_rows() == [('example.test.', 'A', '192.0.2.104'), ('example.test.', 'MX', '10 mail.old.test.'),
+                                  ('example.test.', 'NS', 'ns1.target.test.'), ('example.test.', 'NS', 'ns2.target.test.'),
+                                  ('example.test.', 'SPF', 'v=spf1 mx a ~all'), ('shop.example.test.', 'A', '192.0.2.20'),
+                                  ('www.example.test.', 'CNAME', 'example.test.')], dns_rows()
+            assert dns['done'] and dns['zones'][0]['manual'] == ['test.example.test A 192.0.2.30 (switched off in the old ISPConfig, not copied)']
+            assert dns['skipped'] == ["alias.test: public DNS does not use the old ISPConfig's name servers (ns1.registrar.test)"], dns
         assert not FakeApi.rows['/system/api-keys/501']['active']
         assert FakeApi.rows['/sites/web-child-domains/104']['domain'] == 'alias.test'
         db = migration.state['databases']['old_db']
@@ -744,7 +811,9 @@ def main():
         sql("INSERT INTO old_db.items VALUES(2,'new row');")
         (source_root / 'web/delete-on-sync.txt').unlink()
         (source_root / 'web/new.txt').write_text('new file')
+        records = dns_rows()
         migration.run(sync=True, source_quiesced=True, target_quiesced=True)
+        assert dns_rows() == records, 'a sync keeps the created DNS zones'
         assert sql('SELECT COUNT(*) FROM `%s`.items' % db['name']) == '2'
         assert not (target_root / 'web/delete-on-sync.txt').exists()
         assert (target_root / 'web/new.txt').read_text() == 'new file'
@@ -765,7 +834,8 @@ def main():
             assert credential_file.is_file(), 'externally supplied credentials must not be deleted'
             assert credential_file.stat().st_mode & 0o777 == 0o600
             assert 'source-test-password' not in (Path(state) / 'state.json').read_text()
-        print('PASS (%s): inventory, plan, provisioning contract, real SSH/rsync/SQL, interrupted import resume, WordPress config, symlinks, ownership, backups, final sync and scoped SQL import' % mode)
+    public.close()
+    print('PASS (%s): inventory, plan, provisioning contract, real SSH/rsync/SQL, interrupted import resume, WordPress config, symlinks, ownership, backups, DNS zones, final sync and scoped SQL import' % mode)
 
 
 if __name__ == '__main__':

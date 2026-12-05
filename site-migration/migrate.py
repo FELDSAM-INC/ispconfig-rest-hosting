@@ -1004,7 +1004,7 @@ def rewrite_old_paths(tree, old_root, new_root, *, chroot=False):
     return changed
 
 
-# --- DNS zones of a Plesk website ------------------------------------------------------------
+# --- DNS zones of a migrated website (Plesk or the old ISPConfig) ----------------------------
 # Plesk's transfer ACL and secondary-zone rows are no zone data.
 PLESK_DNS_SKIP = frozenset(('AXFR', 'master', 'none'))
 # Longest record name ISPConfig accepts per type (legacy dns_a/dns_aaaa forms); others take 255.
@@ -1123,16 +1123,20 @@ def record_value(record):
         return '%d %s' % (record['priority'], record['hostname'])
     if kind == 'SRV':
         return '%d %d %d %s' % (record['priority'], record['weight'], record['port'], record['hostname'])
+    if kind == 'CAA':
+        return '%d %s "%s"' % (record['caa_flag'], record['caa_type'], record.get('additional') or record.get('ca_issuer') or '')
     return record.get('data', '')
 
 
-def nova_zone(zone, records, *, plesk_addresses, ipv4, ipv6, nameservers):
-    """The new ISPConfig zone of one Plesk zone: everything is copied, except that the new DNS server's name servers
-    replace Plesk's (NS and SOA) and A/AAAA records with an address of the Plesk server get the new web server's.
+def nova_zone(zone, records, *, source_addresses, ipv4, ipv6, nameservers, keep=frozenset()):
+    """The new ISPConfig zone of one zone of the old server: everything is copied, except that the new DNS server's
+    name servers replace the old ones (NS and SOA) and A/AAAA records with an address of the old web server get the
+    new web server's, unless their name is in keep (other websites of the old server, migrated later).
 
-    zone/records are `plesk db` rows (settings in seconds, record ttl NULL = zone default). The result has the
-    zone body (created inactive), the record bodies, the remapped names, SPF/DMARC texts ISPConfig writes differently
-    (same meaning, its own order) and the records left for the operator.
+    zone/records are `plesk db` rows, or the old ISPConfig's in their shape (ispconfig_dns_rows): settings in seconds,
+    record ttl NULL = zone default. The result has the zone body (created inactive), the record bodies, the remapped
+    and kept names, SPF/DMARC texts ISPConfig writes differently (same meaning, its own order) and the records left
+    for the operator.
     """
     origin = str(zone['name']).strip().lower().rstrip('.')
 
@@ -1140,8 +1144,9 @@ def nova_zone(zone, records, *, plesk_addresses, ipv4, ipv6, nameservers):
         return str(row['host']).strip().lower().rstrip('.')
 
     default_ttl = max(int(zone['ttl'] or 3600), 60)
-    plesk_ns = {str(row['val']).strip().lower().rstrip('.') for row in records if row['type'] == 'NS' and host_of(row) == origin}
-    created, remapped, rewritten, manual, dmarc, seen = [], [], [], [], [], set()
+    source_ns = {str(row['val']).strip().lower().rstrip('.') for row in records if row['type'] == 'NS' and host_of(row) == origin
+                 and not row.get('inactive')}
+    created, remapped, kept, rewritten, manual, dmarc, seen = [], [], [], [], [], [], set()
 
     def add(record):
         key = json.dumps(record, sort_keys=True)
@@ -1157,6 +1162,9 @@ def nova_zone(zone, records, *, plesk_addresses, ipv4, ipv6, nameservers):
         shown = '%s %s %s' % (host, kind, value if len(value) <= 60 else value[:57] + '...')
         if kind in PLESK_DNS_SKIP:
             continue
+        if row.get('inactive'):
+            manual.append(shown + ' (switched off in the old ISPConfig, not copied)')
+            continue
         if host != origin and not host.endswith('.' + origin):
             manual.append(shown + ' (outside the zone)')
             continue
@@ -1170,16 +1178,18 @@ def nova_zone(zone, records, *, plesk_addresses, ipv4, ipv6, nameservers):
         if kind == 'NS':
             if host == origin:
                 continue  # the zone's own name servers: the new DNS server's, added above
-            # A subzone delegated to the Plesk name servers moves to the new DNS server too.
-            for server in nameservers if target in plesk_ns else [target]:
+            # A subzone delegated to the old name servers moves to the new DNS server too.
+            for server in nameservers if target in source_ns else [target]:
                 add(dict(base, type='NS', data=server + '.'))
         elif kind in ('A', 'AAAA'):
             address = ip_text(value)
             if address is None or (':' in address) != (kind == 'AAAA'):
                 manual.append(shown + ' (not an %s address)' % ('IPv6' if kind == 'AAAA' else 'IPv4'))
                 continue
-            # The addresses of the Plesk name servers themselves stay (glue of ns.* in the provider's zone).
-            if address in plesk_addresses and host not in plesk_ns:
+            # The addresses of the old name servers themselves stay (glue of ns.* in the provider's zone).
+            if address in source_addresses and host not in source_ns and host in keep:
+                kept.append({'name': host, 'type': kind, 'address': address})
+            elif address in source_addresses and host not in source_ns:
                 new = ipv6 if kind == 'AAAA' else ipv4
                 if new is None:
                     manual.append(shown + ' (the new web server has no %s address)' % ('IPv6' if kind == 'AAAA' else 'IPv4'))
@@ -1194,6 +1204,10 @@ def nova_zone(zone, records, *, plesk_addresses, ipv4, ipv6, nameservers):
         elif kind == 'SRV' and target and len(option.split()) == 3 and all(part.isdigit() for part in option.split()):
             priority, weight, port = (int(part) for part in option.split())
             add(dict(base, type='SRV', priority=priority, weight=weight, port=port, hostname=target + '.'))
+        elif kind == 'CAA' and re.fullmatch(r'[0-9]{1,3} (issue|issuewild|iodef)', option) and value \
+                and not any(char in value for char in '"\\\r\n'):
+            flag, tag = option.split()
+            add(dict(base, type='CAA', caa_flag=int(flag), caa_type=tag, **{'additional' if tag == 'iodef' else 'ca_issuer': value}))
         elif kind == 'TXT' and value and not any(char in value for char in '"\\\r\n'):
             if 'v=DKIM' in value:
                 add(dict(base, type='DKIM', data=value))  # stored verbatim
@@ -1233,12 +1247,94 @@ def nova_zone(zone, records, *, plesk_addresses, ipv4, ipv6, nameservers):
     soa = {'origin': origin + '.', 'ns': nameservers[0] + '.', 'mbox': mailbox.replace('@', '.') + '.', 'ttl': default_ttl,
            'refresh': max(int(zone['refresh']), 60), 'retry': max(int(zone['retry']), 60), 'expire': max(int(zone['expire']), 60),
            'minimum': max(int(zone['minimum']), 60), 'active': False}
-    return {'origin': origin, 'soa': soa, 'records': created, 'remapped': remapped, 'rewritten': rewritten, 'manual': manual}
+    return {'origin': origin, 'soa': soa, 'records': created, 'remapped': remapped, 'kept': kept, 'rewritten': rewritten,
+            'manual': manual}
+
+
+# Words for the old server in the DNS plan.
+SOURCE_LABELS = {
+    'plesk': {'in': 'in Plesk', 'servers': 'the Plesk name servers', 'server': 'the Plesk server'},
+    'ispconfig': {'in': 'in the old ISPConfig', 'servers': "the old ISPConfig's name servers", 'server': 'the old web server'},
+}
+# Record types whose ISPConfig data is a name: relative to the zone unless it ends with a dot.
+ISPCONFIG_NAME_DATA = frozenset(('CNAME', 'NS', 'MX', 'ALIAS', 'DNAME', 'PTR'))
+
+
+def ispconfig_name(value, origin):
+    """A record name or target of the old ISPConfig as an absolute name without the dot ("@" and "" are the zone)."""
+    value = str(value or '').strip()
+    if value in ('', '@'):
+        return origin
+    return (value[:-1] if value.endswith('.') else value + '.' + origin).lower()
+
+
+def ispconfig_txt(value):
+    """Text data of the old ISPConfig as one string: its zone file quotes the data; quoted strings someone pasted
+    (a long DKIM key in parts) are joined, as a DNS resolver joins them."""
+    value = str(value or '').strip()
+    if re.fullmatch(r'"[^"\\]*"(?:\s*"[^"\\]*")*', value):
+        return ''.join(re.findall(r'"([^"\\]*)"', value))
+    return value
+
+
+def soa_email(mbox):
+    """The SOA mailbox as an address: hostmaster.example.com. -> hostmaster@example.com (an escaped dot is the mailbox's)."""
+    match = re.fullmatch(r'((?:[^.\\]|\\.)+)\.(.+)', str(mbox or '').strip().rstrip('.'))
+    return match.group(1).replace('\\.', '.') + '@' + match.group(2) if match else ''
+
+
+def ispconfig_dns_rows(result):
+    """source-dns.php's zones and records in the shape of Plesk's rows that nova_zone reads: absolute names, the MX/SRV
+    priority, SRV weight and port and the CAA flag and tag in opt; with the old web server's addresses and every old
+    website's name."""
+    rows, origins = [], {}
+    for zone in result['zones']:
+        origin = str(zone['origin']).strip().lower().rstrip('.')
+        origins[int(zone['id'])] = origin
+        rows.append({'t': 'zone', 'id': int(zone['id']), 'name': origin, 'type': 'master', 'status': 0 if zone['active'] == 'Y' else 16,
+                     'email': soa_email(zone['mbox']), 'ttl': int(zone['ttl'] or 0) or 3600, 'refresh': int(zone['refresh']),
+                     'retry': int(zone['retry']), 'expire': int(zone['expire']), 'minimum': int(zone['minimum']),
+                     'dnssec': zone.get('dnssec_wanted') == 'Y'})
+    for record in result['records']:
+        origin = origins.get(int(record['zone']))
+        if origin is None:
+            continue
+        kind, data, aux = str(record['type']).upper(), str(record['data'] or '').strip(), int(record['aux'] or 0)
+        value, opt = data, str(aux)
+        if kind in ISPCONFIG_NAME_DATA:
+            value = ispconfig_name(data, origin) + '.'
+        elif kind == 'SRV' and len(data.split()) == 3:
+            weight, port, target = data.split()
+            value, opt = ispconfig_name(target, origin) + '.', '%d %s %s' % (aux, weight, port)
+        elif kind == 'TXT':
+            value = ispconfig_txt(data)
+        elif kind == 'CAA' and len(data.split(None, 2)) == 3:
+            flag, tag, rest = data.split(None, 2)
+            value, opt = ispconfig_txt(rest), flag + ' ' + tag
+        rows.append({'t': 'record', 'id': int(record['id']), 'zone_id': int(record['zone']), 'type': kind,
+                     'host': ispconfig_name(record['name'], origin) + '.', 'val': value, 'opt': opt,
+                     'ttl': int(record['ttl'] or 0) or None, 'inactive': record['active'] != 'Y'})
+    rows += [{'t': 'ip', 'address': address} for address in result['ips'] if ip_text(address)]
+    rows += [{'t': 'website', 'name': str(name).strip().lower()} for name in result['websites']]
+    return rows
+
+
+def ispconfig_zone_entries(inventory, rows):
+    """The zones of the website, its aliases and subdomains on the old ISPConfig, like Plesk's inventory lists them
+    (a subdomain only when it has a zone of its own)."""
+    found = {row['name']: row['id'] for row in rows if row['t'] == 'zone'}
+    domain = str(inventory['site']['domain']).lower()
+    entries = [{'id': found.get(domain), 'domain': domain, 'role': 'website'}]
+    for child in inventory['children']:
+        name = str(child['domain']).lower()
+        if child['type'] == 'alias' or name in found:
+            entries.append({'id': found.get(name), 'domain': name, 'role': child['type']})
+    return entries
 
 
 class Migration:
     kind = 'ispconfig'
-    dns = True  # Plesk: recreate the website's DNS zones on the new DNS server (--no-dns: not)
+    dns = True  # recreate the website's DNS zones of the old server on the new DNS server (--no-dns: not)
     peers = ()  # the other websites' migrations of the same run (--subscription)
     key_active = False  # the client-bound key is switched on
 
@@ -1631,7 +1727,7 @@ class Migration:
         self.state['source_size'] = self.measure_source(inventory)
         php = self.select_php()
         self.state['cron_jobs'] = self.cron_plan(inventory, client, php) if self.kind == 'plesk' else []
-        if self.kind == 'plesk' and self.dns:
+        if self.dns:
             self.prepare_dns()
         self.preflight()
         staging, free = self.check_free_space()
@@ -1676,7 +1772,11 @@ class Migration:
         else:
             if inventory['children']:
                 print('Shared-root aliases/subdomains: ' + ', '.join(child['domain'] for child in inventory['children']))
-            print('WHMCS product/Create, mail, DNS, certificates and cron jobs remain operator steps.')
+            if self.dns:
+                self.print_dns_plan(self.state['dns'], when='when the copy is complete')
+            else:
+                print('DNS zones: not created (--no-dns)')
+            print('WHMCS product/Create, mail, the DNS switch, certificates and cron jobs remain operator steps.')
         print('Plan only: no writes to source or target servers. State: ' + str(self.directory))
 
     def print_plesk_plan(self, inventory):
@@ -1721,7 +1821,7 @@ class Migration:
         print('WHMCS product/Create, mail, the DNS switch and certificates remain operator steps; '
               'PHP settings of the Plesk domain other than its version and OPcache are not copied.')
 
-    # --- DNS zones (Plesk) ----------------------------------------------------------------------
+    # --- DNS zones of the old server --------------------------------------------------------------
     def hosting_addresses(self):
         """The client's DNS server with its name servers and the new web server's addresses (GET /me/hosting-addresses)."""
         result = self.admin.get('/me/hosting-addresses?client_id=%d' % self.client_id)
@@ -1736,19 +1836,48 @@ class Migration:
         return {'server_id': int(dns[0]['server_id']), 'nameservers': servers,
                 'ipv4': (web[0].get('ipv4') or [None])[0], 'ipv6': (web[0].get('ipv6') or [None])[0]}
 
-    def dns_plan(self, rows=None, lookup=None):
-        """Read-only: the website's Plesk zones that public DNS really delegates to Plesk, as zones of the new DNS server.
+    def ispconfig_dns(self, inventory):
+        """Read-only on the old panel: the zones of the website, its aliases and subdomains with their records, the old
+        web server's addresses (also those of its name in public DNS) and the names of all old websites."""
+        site = inventory['site']
+        # Names the helper accepts; another (e.g. an IDN not in punycode) simply has no zone to copy.
+        names = sorted(name for name in {self.domain} | {str(child['domain']).lower() for child in inventory['children']}
+                       if re.fullmatch(r'[a-z0-9_][a-z0-9_.-]{0,252}', name))
+        result = json.loads(execute(php_remote(self.source['panel_ssh'], 'source-dns.php'),
+                                    data=(json.dumps({'names': names, 'domain_id': int(site['domain_id'])}) + '\n').encode(),
+                                    error_path=self.directory / 'source-dns.log'))
+        rows = ispconfig_dns_rows(result)
+        if result.get('server'):
+            rows += [{'t': 'ip', 'address': address} for address in resolve(result['server'], self.resolvers)['addresses']]
+        return rows
 
-        rows: `plesk db` rows of the zones (read on the Plesk server when None);
+    def dns_plan(self, rows=None, lookup=None):
+        """Read-only: the website's zones on the old server (Plesk or the old ISPConfig) that public DNS really delegates
+        to it, as zones of the new DNS server.
+
+        rows: zone, record and address rows in the shape of `plesk db` rows (read on the old server when None);
         lookup: zone name -> (its name servers in public DNS, error).
         """
+        label = SOURCE_LABELS[self.kind]
         inventory = self.state.get('inventory') or {}
-        if 'dns_zones' not in inventory:
-            inventory = self.source_inventory()  # migration state written before the DNS zones were planned
-        zones = inventory['dns_zones']
-        if rows is None:
-            rows = json.loads(self.plesk({'action': 'dns', 'zones': [zone['id'] for zone in zones]},
-                                         log='plesk-dns.log'))['rows'] if zones else []
+        keep = frozenset()
+        if self.kind == 'plesk':
+            if 'dns_zones' not in inventory:
+                inventory = self.source_inventory()  # migration state written before the DNS zones were planned
+            zones = inventory['dns_zones']
+            if rows is None:
+                rows = json.loads(self.plesk({'action': 'dns', 'zones': [zone['id'] for zone in zones]},
+                                             log='plesk-dns.log'))['rows'] if zones else []
+        else:
+            if not inventory:
+                inventory = self.source_inventory()  # --dns of a website not planned by this tool
+            if rows is None:
+                rows = self.ispconfig_dns(inventory)
+            zones = ispconfig_zone_entries(inventory, rows)
+            # A/AAAA of other websites of the old ISPConfig keep its address: they move with their own migration.
+            own = {str(inventory['site']['domain']).lower()} | {str(child['domain']).lower() for child in inventory['children']}
+            others = {row['name'] for row in rows if row['t'] == 'website'} - own
+            keep = (others | {'www.' + name for name in others}) - own
         lookup = lookup or (lambda name: public_nameservers(name, self.resolvers))
         grouped = plesk_rows(rows)
         found = {row['id']: row for row in grouped.get('zone', [])}
@@ -1756,24 +1885,24 @@ class Migration:
         for row in grouped.get('record', []):
             records.setdefault(row['zone_id'], []).append(row)
         addresses = {ip_text(row['address']) for row in grouped.get('ip', [])} - {None}
-        hosting = self.hosting_addresses()
-        names = [server['name'] for server in hosting['nameservers']]
-        plan = dict(hosting, zones=[], skipped=[])
+        hosting = None  # the client's DNS server, needed only for a zone to create
+        plan = {'zones': [], 'skipped': []}
         synchronized, primary = [], None
         for entry in zones:
             zone = found.get(entry['id'])
             if zone is None:
-                plan['skipped'].append('%s: no DNS zone in Plesk' % entry['domain'])
+                plan['skipped'].append('%s: no DNS zone %s' % (entry['domain'], label['in']))
                 continue
             origin = str(zone['name']).strip().lower().rstrip('.')
             if zone['type'] != 'master' or zone['status'] != 0:
-                plan['skipped'].append('%s: %s in Plesk' % (origin, 'DNS is switched off' if zone['type'] == 'master' else 'secondary zone'))
+                plan['skipped'].append('%s: %s %s' % (origin, 'DNS is switched off' if zone['type'] == 'master' else 'secondary zone',
+                                                      label['in']))
                 continue
-            own = {str(row['val']).strip().lower().rstrip('.') for row in records.get(zone['id'], [])
-                   if row['type'] == 'NS' and str(row['host']).strip().lower().rstrip('.') == origin}
+            own_ns = {str(row['val']).strip().lower().rstrip('.') for row in records.get(zone['id'], [])
+                      if row['type'] == 'NS' and str(row['host']).strip().lower().rstrip('.') == origin and not row.get('inactive')}
             public, error = lookup(origin)
-            if not own & set(public):
-                plan['skipped'].append('%s: public DNS does not use the Plesk name servers (%s)' % (origin, ', '.join(public) or error))
+            if not own_ns & set(public):
+                plan['skipped'].append('%s: public DNS does not use %s (%s)' % (origin, label['servers'], ', '.join(public) or error))
                 continue
             existing = [row for row in self.admin.all('/dns/soa', origin=origin + '.') if str(row.get('origin', '')).lower() == origin + '.']
             mine = self.state['objects'].get('zone:' + origin, {}).get('record', {}).get('id')
@@ -1781,9 +1910,15 @@ class Migration:
                 plan['skipped'].append('%s: the zone already exists in the new ISPConfig (zone ID %s) and is left unchanged'
                                        % (origin, existing[0]['id']))
                 continue
-            copy = nova_zone(zone, records.get(zone['id'], []), plesk_addresses=addresses, ipv4=hosting['ipv4'],
-                             ipv6=hosting['ipv6'], nameservers=names)
+            if hosting is None:
+                hosting = self.hosting_addresses()
+            names = [server['name'] for server in hosting['nameservers']]
+            copy = nova_zone(zone, records.get(zone['id'], []), source_addresses=addresses, ipv4=hosting['ipv4'],
+                             ipv6=hosting['ipv6'], nameservers=names, keep=keep)
             copy['soa']['server_id'] = hosting['server_id']
+            if zone.get('dnssec'):
+                copy['notes'] = ['DNSSEC is on %s and the new zone is not signed: remove the domain\'s DS record at the registrar '
+                                 'and wait for its TTL before changing the name servers' % label['in']]
             if entry.get('sync'):
                 synchronized.append((entry, copy))
                 continue
@@ -1801,7 +1936,7 @@ class Migration:
                 self.domain, 'the alias is not migrated for the website' if not entry.get('child')
                 else 'the zone of %s is not created by this migration' % self.domain)
             plan['zones'].append(copy)
-        return plan
+        return dict(hosting or {'server_id': None, 'nameservers': [], 'ipv4': None, 'ipv6': None}, **plan)
 
     def prepare_dns(self, **source):
         """The DNS plan of this migration: kept once a zone was created, otherwise read again (Plesk may have changed)."""
@@ -1827,10 +1962,15 @@ class Migration:
                 continue
             changes = sorted({'%s -> %s' % (item['old'], item['new']) for item in zone['remapped']})
             names = sorted({item['name'] for item in zone['remapped']})
-            print('  %s: %d records%s' % (zone['origin'], len(zone['records']), '; A/AAAA of the Plesk server (%s) become the new '
-                                          'web server\'s for: %s' % (', '.join(changes), ', '.join(names)) if names else ''))
-            if zone.get('unsynced'):
-                print('  %s: %s' % (zone['origin'], zone['unsynced']))
+            print('  %s: %d records%s' % (zone['origin'], len(zone['records']), '; A/AAAA of %s (%s) become the new web server\'s '
+                                          'for: %s' % (SOURCE_LABELS[self.kind]['server'], ', '.join(changes), ', '.join(names))
+                                          if names else ''))
+            kept = sorted({item['name'] for item in zone.get('kept', [])})
+            if kept:
+                print('  %s: websites of their own %s keep the old address until they are migrated: %s'
+                      % (zone['origin'], SOURCE_LABELS[self.kind]['in'], ', '.join(kept)))
+            for note in ([zone['unsynced']] if zone.get('unsynced') else []) + zone.get('notes', []):
+                print('  %s: %s' % (zone['origin'], note))
             for item in zone.get('rewritten', []):
                 print('  %s: ISPConfig writes "%s" as "%s"' % (item['name'], item['old'], item['new']))
             for record in zone['manual']:
@@ -1928,8 +2068,8 @@ class Migration:
                       'before the DNS switch.' % (address[0], address[1], zone['origin']))
 
     def dns_after_copy(self):
-        """Plesk: the website's DNS zones once its copy is complete (nothing changes for visitors before the DNS switch)."""
-        if self.kind != 'plesk' or not self.dns:
+        """The website's DNS zones once its copy is complete (nothing changes for visitors before the DNS switch)."""
+        if not self.dns:
             return
         try:
             plan = self.prepare_dns()
@@ -1945,7 +2085,6 @@ class Migration:
 
     def dns_only(self, *, plan_only=False, interactive=False):
         """--dns: only the website's DNS zones, e.g. for a website copied before the migration created them."""
-        require(self.kind == 'plesk', '--dns creates the DNS zones of a Plesk website (--from plesk)')
         try:
             plan = self.prepare_dns()
             print('DNS: %s → ISPConfig client %s' % (self.domain, self.client_id))
@@ -1954,7 +2093,7 @@ class Migration:
                 return
             check_counts(self.usage_summary(), self.dns_counts())
             if interactive:
-                confirm('Create these DNS zones in the new ISPConfig? Public DNS keeps using Plesk until the switch.')
+                confirm('Create these DNS zones in the new ISPConfig? Public DNS keeps using the old name servers until the switch.')
             self.create_dns(plan)
         finally:
             self.release_client_key()
@@ -2947,8 +3086,8 @@ def parse_args(argv=None):
                             help='Plesk: also the other websites of the subscription of this main domain, each a website of '
                                  'its own, in one run (kept for later runs)')
         parser.add_argument('--dns', action='store_true',
-                            help='Plesk: only create the DNS zones of the website, e.g. one copied earlier (with --plan: show them)')
-        parser.add_argument('--no-dns', action='store_true', help='Plesk: do not create the DNS zones of the website')
+                            help='Only create the DNS zones of the website, e.g. one copied earlier (with --plan: show them)')
+        parser.add_argument('--no-dns', action='store_true', help='Do not create the DNS zones of the website')
         parser.set_defaults(command='interactive', source_quiesced=False, target_quiesced=False, config_reviewed=False)
         args = parser.parse_args(argv[1:])
         try:
@@ -2974,7 +3113,7 @@ def parse_args(argv=None):
     parser.add_argument('--php', metavar='VERSION', help='With plan/run: PHP version of the new website, e.g. 5.6')
     parser.add_argument('--database', action='append', metavar='NAME', help='Plesk: migrate exactly this database (repeatable)')
     parser.add_argument('--from', dest='source_name', metavar='NAME', help='Old server from "sources" in the configuration, e.g. plesk')
-    parser.add_argument('--no-dns', action='store_true', help='Plesk: do not create the DNS zones of the website')
+    parser.add_argument('--no-dns', action='store_true', help='Do not create the DNS zones of the website')
     return parser.parse_args(argv)
 
 
