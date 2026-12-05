@@ -5,6 +5,8 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.14.0] - 2026-12-05
+
 ### Added
 
 - `ispcp-migrate` copies the **DNS zones of an old ISPConfig website** too, as it does for Plesk: the zones of the
@@ -22,7 +24,7 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Upgrade notes
 
-- `ispconfig-rest extension:update hosting --tag <version>`, then
+- `ispconfig-rest extension:update hosting --tag v1.14.0`, then
   `ispconfig-rest server-tools update --components migration --server <id>` (new helper `source-dns.php`). No
   database migration. An unfinished migration of an old ISPConfig website now creates its zones after the copy;
   `--no-dns` keeps the old behaviour.
