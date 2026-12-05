@@ -5,6 +5,8 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.15.0] - 2026-12-05
+
 ### Added
 
 - `ispcp-migrate --zone example.com CLIENT_ID` copies the **zone of a domain without a website**, from the old ISPConfig
@@ -17,8 +19,9 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ### Upgrade notes
 
-- `ispconfig-rest server-tools update --components migration --server <id>` (`source-dns.php` lists zones and reads a
-  zone without a website).
+- `ispconfig-rest extension:update hosting --tag v1.15.0`, then
+  `ispconfig-rest server-tools update --components migration --server <id>` (`source-dns.php` lists zones and reads a
+  zone without a website). No database migration.
 
 ## [1.14.0] - 2026-12-05
 
