@@ -1073,8 +1073,21 @@ def spf_text(fields):
     return 'v=spf1 ' + ' '.join(tokens + [{'fail': '-', 'softfail': '~', 'neutral': '?'}[fields['policy']] + 'all'])
 
 
+DMARC_FAILURE_OPTIONS = ('0', '1', 'd', 's')
+DMARC_FORMATS = ('afrf', 'iodef')
+
+
+def dmarc_options(value, known):
+    """The options of a DMARC colon list (fo, rf) in their canonical order, or None when one is unknown or repeated."""
+    given = [option.strip().lower() for option in value.split(':')]
+    if not all(option in known for option in given) or len(set(given)) != len(given):
+        return None
+    return ':'.join(option for option in known if option in given)
+
+
 def dmarc_fields(text):
-    """API fields of a DMARC record with only the tags ISPConfig's DMARC record holds (p, sp, rua, ruf, adkim, aspf, pct)."""
+    """API fields of a DMARC record: every tag of RFC 7489 and RFC 9989 (p, sp, np, rua, ruf, adkim, aspf, fo, rf, ri,
+    pct, t, psd). None for an unknown tag or a value ISPConfig's DMARC record cannot hold."""
     tags = [part.strip() for part in text.split(';')]
     if tags[0].replace(' ', '') != 'v=DMARC1':
         return None
@@ -1082,7 +1095,7 @@ def dmarc_fields(text):
     for tag in filter(None, tags[1:]):
         name, equals, value = (part.strip() for part in tag.partition('='))
         name = name.lower()
-        if not equals or name in found or name not in ('p', 'sp', 'rua', 'ruf', 'adkim', 'aspf', 'pct'):
+        if not equals or name in found or name not in ('p', 'sp', 'np', 'rua', 'ruf', 'adkim', 'aspf', 'pct', 'fo', 'rf', 'ri', 't', 'psd'):
             return None
         found[name] = value
     fields = {'policy': found.pop('p', '').lower()}
@@ -1090,11 +1103,18 @@ def dmarc_fields(text):
         return None
     for name, value in found.items():
         lower = value.lower()
-        if name == 'sp' and lower in DMARC_POLICIES or name in ('adkim', 'aspf') and lower in ('r', 's'):
+        if name in ('sp', 'np') and lower in DMARC_POLICIES or name in ('adkim', 'aspf') and lower in ('r', 's') \
+                or name == 't' and lower in ('y', 'n') or name == 'psd' and lower in ('y', 'n', 'u'):
             fields[name] = lower
         elif name == 'pct' and value.isdigit() and int(value) <= 100:
             fields[name] = int(value)
-        elif name in ('rua', 'ruf') and all(re.fullmatch(r'mailto:[^\s,;!@]+@[a-zA-Z0-9.-]+', address.strip())
+        elif name == 'ri' and value.isdigit() and 1 <= int(value) <= 4294967295:
+            fields[name] = int(value)
+        elif name == 'fo' and dmarc_options(value, DMARC_FAILURE_OPTIONS) and not {'0', '1'} <= set(lower.replace(' ', '').split(':')):
+            fields[name] = dmarc_options(value, DMARC_FAILURE_OPTIONS)  # RFC 9989: 0 and 1 exclude each other
+        elif name == 'rf' and dmarc_options(value, DMARC_FORMATS):
+            fields[name] = dmarc_options(value, DMARC_FORMATS)
+        elif name in ('rua', 'ruf') and all(re.fullmatch(r'mailto:[^\s,;!@]+@[a-zA-Z0-9.-]+(![0-9]+[kmgtKMGT]?)?', address.strip())
                                               for address in value.split(',')):
             fields[name] = ','.join(address.strip() for address in value.split(','))
         else:
@@ -1103,12 +1123,18 @@ def dmarc_fields(text):
 
 
 def dmarc_text(fields):
-    """The DMARC text ISPConfig composes from the fields (DnsRecordMetaService::composeDmarc)."""
+    """The DMARC text ISPConfig composes from the fields (DnsRecordMetaService::composeDmarc): its tags in their order,
+    each left out at its default."""
     tags = ['p=' + fields['policy']]
     tags += ['%s=%s' % (name, fields[name]) for name in ('rua', 'ruf') if fields.get(name)]
+    tags += ['fo=' + fields['fo']] if fields.get('fo', '0') != '0' else []
     tags += ['%s=%s' % (name, fields[name]) for name in ('adkim', 'aspf') if fields.get(name, 'r') != 'r']
+    tags += ['rf=' + fields['rf']] if fields.get('rf', 'afrf') != 'afrf' else []
     tags += ['pct=%d' % fields['pct']] if fields.get('pct', 100) != 100 else []
-    tags += ['sp=' + fields['sp']] if fields.get('sp') else []
+    tags += ['ri=%d' % fields['ri']] if fields.get('ri', 86400) != 86400 else []
+    tags += ['%s=%s' % (name, fields[name]) for name in ('sp', 'np') if fields.get(name)]
+    tags += ['t=y'] if fields.get('t') == 'y' else []
+    tags += ['psd=' + fields['psd']] if fields.get('psd', 'u') != 'u' else []
     return 'v=DMARC1; ' + '; '.join(tags)
 
 
@@ -2055,6 +2081,11 @@ class Migration:
                     self.save()
                     continue
                 require(int(created['zone']) == int(record['id']), 'DNS record identity changed')
+                if rr['type'] == 'DMARC' and str(created.get('data', '')) != dmarc_text(rr):
+                    # ispconfig-rest before 1.6.0 drops the tags fo, rf, ri, np, t and psd
+                    zone['manual'].append('%s DMARC %s (the new ISPConfig wrote "%s"; update ispconfig-rest, then correct the record)'
+                                          % (rr['name'], dmarc_text(rr), created.get('data', '')))
+                    self.save()
             entry = self.state['objects'][name]
             if 'activated' not in entry:
                 _, change = self.api.request('PUT', '/dns/soa/%d' % record['id'], {'active': True})

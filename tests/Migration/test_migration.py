@@ -1156,14 +1156,23 @@ class PleskDnsTests(unittest.TestCase):
         fields = m.dmarc_fields('v=DMARC1; p=reject; rua=mailto:a@x.test, mailto:b@y.test; pct=50; aspf=s')
         self.assertEqual({'policy': 'reject', 'rua': 'mailto:a@x.test,mailto:b@y.test', 'pct': 50, 'aspf': 's'}, fields)
         self.assertEqual('v=DMARC1; p=reject; rua=mailto:a@x.test,mailto:b@y.test; aspf=s; pct=50', m.dmarc_text(fields))
-        for text in ('v=DMARC1; rua=mailto:a@x.test', 'v=DMARC1; p=none; fo=d', 'v=DMARC1; p=all', 'v=DMARC1; p=none; rua=a@x.test'):
+        # Every tag of RFC 7489 and RFC 9989, written like ispconfig-rest's composeDmarc (fo and rf in their canonical order)
+        fields = m.dmarc_fields('v=DMARC1; p=quarantine; sp=reject; np=reject; rua=mailto:a@x.test; ruf=mailto:f@x.test!10m; '
+                                'fo=s:1:d; rf=iodef:afrf; ri=3600; adkim=s; t=y; psd=n; pct=100')
+        self.assertEqual({'policy': 'quarantine', 'sp': 'reject', 'np': 'reject', 'rua': 'mailto:a@x.test', 'ruf': 'mailto:f@x.test!10m',
+                          'fo': '1:d:s', 'rf': 'afrf:iodef', 'ri': 3600, 'adkim': 's', 't': 'y', 'psd': 'n', 'pct': 100}, fields)
+        self.assertEqual('v=DMARC1; p=quarantine; rua=mailto:a@x.test; ruf=mailto:f@x.test!10m; fo=1:d:s; adkim=s; rf=afrf:iodef; '
+                         'ri=3600; sp=reject; np=reject; t=y; psd=n', m.dmarc_text(fields))
+        self.assertEqual('v=DMARC1; p=none', m.dmarc_text(m.dmarc_fields('v=DMARC1; p=none; fo=0; rf=afrf; ri=86400; t=n; psd=u')))
+        for text in ('v=DMARC1; rua=mailto:a@x.test', 'v=DMARC1; p=none; fo=0:1', 'v=DMARC1; p=none; fo=d:d', 'v=DMARC1; p=all',
+                     'v=DMARC1; p=none; rua=a@x.test', 'v=DMARC1; p=none; ri=0', 'v=DMARC1; p=none; rf=pdf', 'v=DMARC1; p=none; x=1'):
             with self.subTest(text=text):
                 self.assertIsNone(m.dmarc_fields(text))
         # Without a DKIM record ISPConfig refuses DMARC: left to the operator, like DMARC it cannot express.
         zone = self.zone([record_row(1, 31, 'TXT', '_dmarc.shop.test.', 'v=DMARC1; p=quarantine; adkim=s; aspf=s'),
                           record_row(2, 31, 'TXT', 'shop.test.', 'v=spf1 a mx -all'),
-                          record_row(3, 31, 'TXT', '_dmarc.shop.test.', 'v=DMARC1; p=none; fo=d')])
-        self.assertEqual(['_dmarc.shop.test TXT v=DMARC1; p=none; fo=d (DMARC that ISPConfig cannot hold as is)',
+                          record_row(3, 31, 'TXT', '_dmarc.shop.test.', 'v=DMARC1; p=none; fo=0:1')])
+        self.assertEqual(['_dmarc.shop.test TXT v=DMARC1; p=none; fo=0:1 (DMARC that ISPConfig cannot hold as is)',
                           '_dmarc.shop.test TXT v=DMARC1; p=quarantine; adkim=s; aspf=s (ISPConfig accepts DMARC only in a zone with a '
                           'DKIM record)'], sorted(zone['manual']))
 

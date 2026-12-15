@@ -415,7 +415,7 @@ PY;
             $record(7, 31, 'MX', 'shop.test.', 'mail.provider.test.', '10', 7200),
             $record(8, 31, 'SRV', '_autodiscover._tcp.shop.test.', 'mail.provider.test.', '5 25 443'),
             $record(9, 31, 'TXT', 'shop.test.', 'v=spf1 +a +mx include:_spf.provider.test -all', '', 86400),
-            $record(10, 31, 'TXT', '_dmarc.shop.test.', 'v=DMARC1; p=quarantine; adkim=s; aspf=s'),
+            $record(10, 31, 'TXT', '_dmarc.shop.test.', 'v=DMARC1; p=quarantine; ruf=mailto:failures@shop.test; fo=1; adkim=s; aspf=s; np=reject'),
             $record(11, 31, 'TXT', 'dkim._domainkey.shop.test.', self::DKIM),
             $record(12, 31, 'A', 'mail.shop.test.', '198.51.100.7'), $record(13, 31, 'NS', 'dev.shop.test.', 'ns1.other.test.'),
             $record(14, 31, 'TXT', '*.shop.test.', 'next to a CNAME'),  // Plesk allowed it; ISPConfig refuses data at a CNAME
@@ -476,7 +476,7 @@ PY;
             ['shop.test.', 'NS', 'ns1.target.test.', 0, 7200, 'Y'], ['shop.test.', 'NS', 'ns2.target.test.', 0, 7200, 'Y'],
             ['*.shop.test.', 'CNAME', 'shop.test.', 0, 7200, 'Y'],
             ['_autodiscover._tcp.shop.test.', 'SRV', '25 443 mail.provider.test.', 5, 7200, 'Y'],
-            ['_dmarc.shop.test.', 'TXT', 'v=DMARC1; p=quarantine; adkim=s; aspf=s', 0, 7200, 'Y'],
+            ['_dmarc.shop.test.', 'TXT', 'v=DMARC1; p=quarantine; ruf=mailto:failures@shop.test; fo=1; adkim=s; aspf=s; np=reject', 0, 7200, 'Y'],
             ['dev.shop.test.', 'NS', 'ns1.other.test.', 0, 7200, 'Y'], ['dkim._domainkey.shop.test.', 'TXT', self::DKIM, 0, 7200, 'Y'],
             ['mail.shop.test.', 'A', '198.51.100.7', 0, 7200, 'Y'],
             ['shop.test.', 'A', '198.51.100.119', 0, 60, 'Y'], ['shop.test.', 'AAAA', '2001:db8:100::a877', 0, 60, 'Y'],

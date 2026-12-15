@@ -5,6 +5,13 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- `ispcp-migrate`: copying a zone (`--dns`, `--zone`, a website's zones) copies DMARC records with every tag of RFC 7489
+  and RFC 9989, including `ruf`, `fo`, `rf`, `ri`, `np`, `t` and `psd`. Before, a DMARC record with `fo`, `rf` or `ri`
+  was left to the operator as MANUAL. Needs ispconfig-rest 1.6.0. An older ispconfig-rest leaves these tags out, and the
+  copy then lists the DMARC record as MANUAL with the text it wrote.
+
 ## [1.15.1] - 2026-12-05
 
 ### Fixed

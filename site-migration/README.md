@@ -303,7 +303,7 @@ in the new ISPConfig are listed and left alone. The copy keeps every record, TTL
 - SPF and DMARC become ISPConfig's SPF and DMARC records, which write the same rules in their own order
   (`+a +mx` → `mx a`; the plan prints each changed text); DKIM is copied verbatim. ISPConfig accepts a DMARC record
   only in a zone with a DKIM record and one SPF record, so a DMARC without DKIM is listed as `MANUAL`, like SPF or
-  DMARC that ISPConfig's records cannot express (`ptr`, `redirect=`, `+all`, DMARC `fo=`) and record types it does
+  DMARC that ISPConfig's records cannot express (`ptr`, `redirect=`, `+all`, an unknown DMARC tag) and record types it does
   not hold (e.g. Plesk's `HTTPS`).
 
 A zone Plesk keeps in step with the domain's (the alias's *Synchronize DNS zone with the primary domain*) stays so:
