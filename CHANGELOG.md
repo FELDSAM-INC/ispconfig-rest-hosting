@@ -5,6 +5,8 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [1.17.0] - 2026-12-21
+
 ### Added
 
 - ISPConfig 3.4 support.
@@ -19,6 +21,14 @@ versions follow [Semantic Versioning](https://semver.org/).
 - `ispcp-migrate` asks the new name server about the zones it created without recursion. A recursive query from the
   server's local networks lands in ISPConfig 3.4's view "resolver", which has none of the panel's zones, so the check
   warned that the server does not answer.
+
+### Upgrade notes
+
+- `ispconfig-rest extension:update hosting --tag v1.17.0`, then `ispconfig-rest server-tools update`, which refreshes
+  dns-catalog and the migration tool on the servers that have them. No database migration. Works with ispconfig-rest
+  1.1.0 and later; with ISPConfig 3.4 use ispconfig-rest 1.7.0.
+- Update before ISPConfig. A DNS server updated from 3.3 keeps its `named.conf` without views; a new DNS server
+  installed with 3.4 needs this release for dns-catalog.
 
 ## [1.16.0] - 2026-12-15
 
