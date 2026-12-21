@@ -111,4 +111,38 @@ CONF;
         $this->assertStringEndsWith(DnsCatalog::INCLUDE."\n", $with);
         $this->assertNull(DnsCatalog::withInclude($with));
     }
+
+    public function test_with_bind_views_the_catalog_joins_the_view_of_the_panel_zones(): void
+    {
+        // The layout ISPConfig 3.4 writes (installer_base.lib.php configure_bind_views).
+        $named = "include \"/etc/bind/named.conf.options\";\n\n"
+            ."// ISPConfig: the server and its local networks resolve in the view \"resolver\", which has no zones of the panel.\n"
+            ."view \"resolver\" {\n\tmatch-clients { localhost; localnets; };\n\tmatch-recursive-only yes;\n\trecursion yes;\n"
+            ."\tinclude \"/etc/bind/named.conf.default-zones\";\n};\n\n"
+            ."view \"external\" {\n\tmatch-clients { any; };\n\trecursion no;\n\tinclude \"/etc/bind/named.conf.local\";\n};\n";
+        $this->assertTrue(DnsCatalog::hasViews($named));
+        $this->assertFalse(DnsCatalog::hasViews("include \"/etc/bind/named.conf.local\";\n// view \"x\" {\n"));
+
+        $with = DnsCatalog::withInclude($named);
+
+        $this->assertStringContainsString(
+            "\tinclude \"/etc/bind/named.conf.local\";\n\t".DnsCatalog::INCLUDE."\n};\n",
+            $with,
+            'the catalog zone is served where the member zones are'
+        );
+        $this->assertStringContainsString(
+            DnsCatalog::KEY_INCLUDE."\nview \"resolver\" {",
+            $with,
+            'the key is global, because the global allow-transfer names it'
+        );
+        $this->assertSame(1, substr_count($with, DnsCatalog::KEY_INCLUDE));
+        $this->assertNull(DnsCatalog::withInclude($with));
+
+        $configuration = DnsCatalog::configuration('c.invalid', 'k', [], false);
+        $this->assertStringNotContainsString(DnsCatalog::KEY_FILE, $configuration);
+        $this->assertStringContainsString(DnsCatalog::KEY_INCLUDE, DnsCatalog::configuration('c.invalid', 'k', []));
+
+        $this->expectException(RuntimeException::class);
+        DnsCatalog::withInclude("view \"a\" {\n\tzone \"x\" { type hint; file \"f\"; };\n};\n");
+    }
 }

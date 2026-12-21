@@ -493,6 +493,17 @@ class SiteInventoryTests(unittest.TestCase):
         self.assertEqual([OLD_WEB], m.resolve('example.sk', [silent.getsockname(), dns.address], timeout=0.2)['addresses'])
         self.assertEqual('timeout', m.resolve('example.sk', [silent.getsockname()], timeout=0.2)['error'])
 
+    def test_the_new_name_server_is_asked_about_its_zone_without_recursion(self):
+        # ISPConfig 3.4's BIND views answer recursive queries from the server's local networks in the view
+        # "resolver", which has none of the panel's zones.
+        dns = self.resolver({'example.sk': [('NS', 'ns0.example.net')]})
+        m.dns_query(dns.address, 'example.sk', m.DNS_NS, recursive=False)
+        m.dns_query(dns.address, 'example.sk', m.DNS_NS)
+        self.assertEqual([False, True], dns.recursion)
+        with patch.object(m, 'dns_query', return_value=(0, [('example.sk', m.DNS_NS, 'ns0.example.net')])) as query:
+            self.assertTrue(m.zone_served('192.0.2.53', 'example.sk', {'ns0.example.net'}))
+        self.assertFalse(query.call_args.kwargs['recursive'])
+
     def test_truncated_answer_is_repeated_over_tcp(self):
         dns = self.resolver({'big.example.sk': [('A', OLD_WEB)]}, truncate={'big.example.sk'})
         self.assertEqual([OLD_WEB], m.resolve('big.example.sk', [dns.address])['addresses'])

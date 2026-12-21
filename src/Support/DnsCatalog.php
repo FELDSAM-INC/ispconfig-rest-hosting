@@ -20,6 +20,8 @@ final class DnsCatalog
 
     public const INCLUDE = 'include "'.self::CONF_FILE.'";';
 
+    public const KEY_INCLUDE = 'include "'.self::KEY_FILE.'";';
+
     /**
      * Primary zones of `named-checkconf -p` output, and those left out for their own transfer list.
      *
@@ -108,14 +110,16 @@ final class DnsCatalog
 
     /**
      * The catalog zone's own configuration: transfers with the TSIG key only, NOTIFY to the registered secondaries.
+     * With BIND views the key is included at the top level of named.conf instead (withInclude()), because the global
+     * allow-transfer list of named.conf.options names it and this file then sits inside a view.
      *
      * @param string[] $notify secondary addresses
      */
-    public static function configuration(string $catalog, string $key, array $notify): string
+    public static function configuration(string $catalog, string $key, array $notify, bool $withKey = true): string
     {
         $lines = [
             '// Managed by ispconfig-dns-catalog (spec 055). Change it with the ispconfig-dns-catalog command.',
-            'include "'.self::KEY_FILE.'";',
+            ...($withKey ? [self::KEY_INCLUDE] : []),
             'zone "'.$catalog.'" {',
             "\ttype primary;",
             "\tfile \"".self::ZONE_FILE.'";',
@@ -195,13 +199,40 @@ final class DnsCatalog
         return $result === $options ? null : $result;
     }
 
-    /** named.conf with the include of the catalog configuration; null when it has it already. */
+    /**
+     * Whether named.conf has views. ISPConfig 3.4 sets up the views "resolver" and "external" on install and on an
+     * update with "Reconfigure services" (installer_base.lib.php configure_bind_views); with views every zone must
+     * be inside a view.
+     */
+    public static function hasViews(string $namedConf): bool
+    {
+        $code = (string) preg_replace('~//[^\n]*|#[^\n]*|/\*.*?\*/~s', '', $namedConf);
+
+        return preg_match('/^\s*view\s+"/m', $code) === 1;
+    }
+
+    /**
+     * named.conf with the include of the catalog configuration; null when it has it already. Without views it is
+     * appended. With views it goes into the view that includes named.conf.local, where ISPConfig's zones are served,
+     * and the key is included at the top level before the first view.
+     */
     public static function withInclude(string $namedConf): ?string
     {
         if (str_contains($namedConf, self::INCLUDE)) {
             return null;
         }
+        if (! self::hasViews($namedConf)) {
+            return rtrim($namedConf, "\n")."\n".self::INCLUDE."\n";
+        }
+        if (preg_match('~^([ \t]*)include\s+"[^"\n]*/named\.conf\.local"\s*;[^\n]*\n~m', $namedConf, $local, PREG_OFFSET_CAPTURE) !== 1) {
+            throw new RuntimeException('named.conf has views, but none includes named.conf.local.');
+        }
+        $end = $local[0][1] + strlen($local[0][0]);
+        $named = substr($namedConf, 0, $end).$local[1][0].self::INCLUDE."\n".substr($namedConf, $end);
+        if (! str_contains($named, self::KEY_INCLUDE)) {
+            $named = (string) preg_replace('/^(?=view\s+")/m', self::KEY_INCLUDE."\n", $named, 1);
+        }
 
-        return rtrim($namedConf, "\n")."\n".self::INCLUDE."\n";
+        return $named;
     }
 }

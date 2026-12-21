@@ -16,7 +16,7 @@ docker build -q -t ispcp-dns-catalog-ansible -f "$here/controller.Dockerfile" "$
 docker network create --subnet 10.231.78.0/24 "$net" >/dev/null
 docker run -d --name ispcp-catalog-primary --hostname ns1.test --network "$net" --ip 10.231.78.10 -v "$repo:/app:ro" ispcp-dns-catalog-test sleep infinity >/dev/null
 docker run -d --name ispcp-catalog-secondary --hostname ns2.test --network "$net" --ip 10.231.78.20 ispcp-dns-catalog-test sh -c 'named -u bind -c /etc/bind/named.conf; sleep infinity' >/dev/null
-docker exec ispcp-catalog-primary bash /app/tests/Integration/dns-catalog/primary.sh
+docker exec -e VIEWS="${VIEWS:-0}" ispcp-catalog-primary bash /app/tests/Integration/dns-catalog/primary.sh
 cat > "$inventory" <<'INV'
 all:
   vars:
@@ -33,9 +33,9 @@ all:
           ispcp_manage_service: false
 INV
 for run in first second; do
-    docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "$(command -v docker):/usr/bin/docker:ro" -v "$ansible_dir/dns-secondary:/play:ro" \
+    docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v "$(command -v docker):/usr/bin/docker:ro" -v "$ansible_dir:/play:ro" \
         -v "$inventory:/inventory.yml:ro" -e ANSIBLE_HOST_KEY_CHECKING=False -e ANSIBLE_STDOUT_CALLBACK=default ispcp-dns-catalog-ansible \
-        ansible-playbook -i /inventory.yml /play/secondary.yml | tee "$log" | grep -E '^(PLAY RECAP|ispcp-catalog-)' || { cat "$log"; exit 1; }
+        ansible-playbook -i /inventory.yml /play/dns-secondary/secondary.yml | tee "$log" | grep -E '^(PLAY RECAP|ispcp-catalog-)' || { cat "$log"; exit 1; }
 done
 grep -q 'ispcp-catalog-secondary *: ok=[0-9]* *changed=0 ' "$log" && echo 'PASS second playbook run changes nothing'
 answer() { docker exec ispcp-catalog-secondary dig +norec +short @127.0.0.1 "www.$1" A; }

@@ -18,6 +18,9 @@ its remote API, through ispconfig-rest or the WHMCS module.
   `allow-transfer {none;};` becomes the key alone). A copy of that file goes to
   `/usr/local/ispconfig/server/conf-custom/install/named.conf.options.master`, the template ISPConfig uses when an update
   reconfigures services, so updates keep it. If you edit `named.conf.options` later, update that copy as well.
+- With the BIND views of ISPConfig 3.4 (a new 3.4 DNS server), the catalog zone joins the view that includes
+  `named.conf.local`, and the key is included at the top level of `named.conf`. An ISPConfig 3.4 update sets up no
+  views on a server with the catalog: it reports that `named.conf.ispcp-catalog` has own zones and keeps `named.conf`.
 - Registered secondaries (`ispconfig-dns-catalog secondary add IP`) are notified of changes of the catalog and of every
   member zone, also as hidden secondaries that the zones' NS records do not name. Without NOTIFY a secondary still sees
   catalog changes within five minutes and zone changes at their SOA refresh.

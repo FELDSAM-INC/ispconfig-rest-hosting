@@ -21,11 +21,38 @@ CONF
 zone() { printf '$TTL 300\n@ IN SOA ns1.%s. hostmaster.%s. ( %s 3600 600 86400 300 )\n@ IN NS ns1.%s.\nns1 IN A 192.0.2.53\nwww IN A %s\n' "$1" "$1" "$2" "$1" "$3" > "/etc/bind/pri.$1"; }
 zone a.test 1 192.0.2.80; zone b.test 1 192.0.2.81; zone c.test 1 192.0.2.82
 printf 'zone "a.test" {\n        type master;\n        file "/etc/bind/pri.a.test";\n};\nzone "b.test" {\n        type master;\n        allow-transfer {192.0.2.1;};\n        file "/etc/bind/pri.b.test";\n};\n' > /etc/bind/named.conf.local
+if [ "${VIEWS:-0}" = 1 ]; then
+	# The views ISPConfig 3.4 sets up (installer_base.lib.php configure_bind_views): its zones are served in "external".
+	cat > /etc/bind/named.conf <<'CONF'
+include "/etc/bind/named.conf.options";
+
+view "resolver" {
+	match-clients { localhost; localnets; };
+	match-recursive-only yes;
+	recursion yes;
+	include "/etc/bind/named.conf.default-zones";
+};
+
+view "external" {
+	match-clients { any; };
+	recursion no;
+	include "/etc/bind/named.conf.local";
+};
+CONF
+	sed -i 's/^\trecursion no;$//' /etc/bind/named.conf.options
+fi
 named -u bind -c /etc/bind/named.conf
 cp -R /app/dns-catalog /opt/release/ && cp /app/src/Support/DnsCatalog.php /opt/release/src/Support/
 chown -R root:root /opt/release && chmod -R go-w /opt/release
 bash /opt/release/dns-catalog/install.sh --catalog catalog.ns1.test.invalid
 ispconfig-dns-catalog status
+if [ "${VIEWS:-0}" = 1 ]; then
+	named-checkconf /etc/bind/named.conf
+	grep -q '^include "/etc/bind/ispcp-catalog.key";$' /etc/bind/named.conf
+	awk '/^view "external"/,/^};/' /etc/bind/named.conf | grep -q 'include "/etc/bind/named.conf.ispcp-catalog";'
+	if grep -q 'ispcp-catalog.key' /etc/bind/named.conf.ispcp-catalog; then echo 'the key is included twice'; exit 1; fi
+	echo 'PASS with BIND views the catalog zone is served in the view of the panel zones'
+fi
 grep -q 'allow-transfer { key "ispcp-catalog.' /etc/bind/named.conf.options
 grep -q 'allow-transfer { key "ispcp-catalog.' /usr/local/ispconfig/server/conf-custom/install/named.conf.options.master
 [[ $(stat -c '%U:%G %a' /etc/bind/ispcp-catalog.key) = 'root:bind 640' ]]

@@ -21,6 +21,7 @@ class FakeDns:
         self.records, self.rcode = records or {}, rcode
         self.cname_only, self.truncate = set(cname_only), set(truncate)
         self.queries = []
+        self.recursion = []  # the RD flag of each query
         self.udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.udp.bind(('127.0.0.1', 0))
         self.port = self.udp.getsockname()[1]
@@ -44,6 +45,7 @@ class FakeDns:
             offset += 1 + query[offset]
         name, qtype = '.'.join(labels).lower(), struct.unpack('!H', query[end - 4:end - 2])[0]
         self.queries.append((name, qtype, 'tcp' if tcp else 'udp'))
+        self.recursion.append(bool(struct.unpack('!H', query[2:4])[0] & 0x0100))
         answers, rcode, owner = [], self.rcode, name
         if not rcode and not tcp and name in self.truncate:
             return struct.pack('!HHHHHH', ident, 0x8380, 1, 0, 0, 0) + query[12:end]

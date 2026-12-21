@@ -2821,12 +2821,14 @@ def recv_exact(sock, size):
     return data
 
 
-def dns_query(resolver, name, qtype, timeout=3.0):
-    """One recursive query over UDP (TCP when truncated): (rcode, records)."""
+def dns_query(resolver, name, qtype, timeout=3.0, recursive=True):
+    """One query over UDP (TCP when truncated): (rcode, records). Recursive for resolvers; a question to a name
+    server about its own zone must not be: with the BIND views of ISPConfig 3.4 a recursive query from the server's
+    local networks lands in the view "resolver", which has none of the panel's zones."""
     host, port = resolver
     question = b''.join(bytes([len(label)]) + label.encode('ascii') for label in name.split('.')) + b'\0' + struct.pack('!HH', qtype, 1)
     ident = secrets.randbits(16)
-    packet = struct.pack('!HHHHHH', ident, 0x0100, 1, 0, 0, 0) + question
+    packet = struct.pack('!HHHHHH', ident, 0x0100 if recursive else 0, 1, 0, 0, 0) + question
     deadline = time.monotonic() + timeout
     try:
         with socket.socket(socket.AF_INET6 if ':' in host else socket.AF_INET, socket.SOCK_DGRAM) as udp:
@@ -2919,7 +2921,7 @@ def public_nameservers(name, resolvers, timeout=3.0):
 def zone_served(address, origin, nameservers, timeout=3.0):
     """True when the DNS server at address answers for the zone with exactly these name servers."""
     try:
-        rcode, records = dns_query((address, 53), ascii_hostname(origin), DNS_NS, timeout)
+        rcode, records = dns_query((address, 53), ascii_hostname(origin), DNS_NS, timeout, recursive=False)
     except DnsError:
         return False
     return rcode == 0 and {value for owner, rtype, value in records if rtype == DNS_NS and owner == origin} == set(nameservers)

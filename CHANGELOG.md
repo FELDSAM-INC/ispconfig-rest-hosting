@@ -5,6 +5,21 @@ versions follow [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- ISPConfig 3.4 support.
+
+### Fixed
+
+- dns-catalog with the BIND views of ISPConfig 3.4 (views "resolver" and "external", set up on new installs): the
+  catalog zone is included in the view that includes `named.conf.local`, and the TSIG key at the top level of
+  `named.conf`, because the global `allow-transfer` list names it. Before, the include at the top level made
+  `named-checkconf` refuse the configuration ("when using 'view' statements, all zones must be in views"), so the
+  installer rolled back. On a DNS server updated from 3.3, the update keeps `named.conf` and sets up no views.
+- `ispcp-migrate` asks the new name server about the zones it created without recursion. A recursive query from the
+  server's local networks lands in ISPConfig 3.4's view "resolver", which has none of the panel's zones, so the check
+  warned that the server does not answer.
+
 ## [1.16.0] - 2026-12-15
 
 ### Changed

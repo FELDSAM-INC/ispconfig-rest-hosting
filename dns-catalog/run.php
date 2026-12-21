@@ -194,7 +194,7 @@ try {
                 throw new RuntimeException(DnsCatalog::KEY_FILE.' holds another key than '.$settings['key'].'.');
             }
             save($settings);
-            put(DnsCatalog::CONF_FILE, DnsCatalog::configuration($settings['catalog'], $settings['key'], $settings['notify']), 0644, 'bind');
+            put(DnsCatalog::CONF_FILE, DnsCatalog::configuration($settings['catalog'], $settings['key'], $settings['notify'], ! DnsCatalog::hasViews((string) file_get_contents(NAMED))), 0644, 'bind');
             sync($settings, false);
             $named = DnsCatalog::withInclude((string) file_get_contents(NAMED));
             if ($named !== null) {
@@ -268,7 +268,7 @@ try {
             $saved = snapshot([CONFIG, DnsCatalog::CONF_FILE, OPTIONS, CUSTOM]);
             try {
                 save($settings);
-                put(DnsCatalog::CONF_FILE, DnsCatalog::configuration($settings['catalog'], $settings['key'], $settings['notify']), 0644, 'bind');
+                put(DnsCatalog::CONF_FILE, DnsCatalog::configuration($settings['catalog'], $settings['key'], $settings['notify'], ! DnsCatalog::hasViews((string) file_get_contents(NAMED))), 0644, 'bind');
                 // Member zones notify their NS hosts; the managed global list adds the registered secondaries.
                 $own = false;
                 foreach ([OPTIONS, CUSTOM] as $file) {
